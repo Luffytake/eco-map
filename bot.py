@@ -26,7 +26,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 # ---------------------------------------------------------------- настройки
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()          # только из переменных Railway
-ADMIN_ID = int(os.environ["ADMIN_ID"])
+ADMIN_ID = int(os.environ["ADMIN_ID"])               # админ «M» (как и раньше, из Railway)
+SECOND_ADMIN_ID = int(os.getenv("SECOND_ADMIN_ID", "6987245942"))  # админ «F»
+
+# id -> метка админа. Поменять метки местами: ADMIN_LABEL / SECOND_ADMIN_LABEL в Railway
+ADMINS = {
+    ADMIN_ID: os.getenv("ADMIN_LABEL", "M"),
+    SECOND_ADMIN_ID: os.getenv("SECOND_ADMIN_LABEL", "F"),
+}
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()     # адрес index.html (необязательно)
 
 # Для Railway: подключите Volume и укажите пути на него, например /data/...
@@ -85,6 +92,22 @@ def init_db() -> None:
             )
             """
         )
+        # кому из админов ушло сообщение с отчётом (чтобы закрыть кнопки у обоих)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS report_messages (
+                report_id INTEGER,
+                chat_id INTEGER,
+                message_id INTEGER,
+                PRIMARY KEY (report_id, chat_id)
+            )
+            """
+        )
+        # кто из админов обработал отчёт (для старых баз добавляем колонку)
+        try:
+            conn.execute("ALTER TABLE reports ADD COLUMN moderator TEXT")
+        except sqlite3.OperationalError:
+            pass
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_user ON reports(user_id, status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_points ON users(points DESC)")
 
@@ -109,9 +132,10 @@ def db_create_report(user_id, username, action_type, points, comment, photo_path
         return cur.lastrowid
 
 
-def db_moderate(report_id: int, approve: bool):
+def db_moderate(report_id: int, approve: bool, moderator: str):
     """Возвращает (результат, user_id, points).
-    результат: 'ok' | 'not_found' | 'processed'."""
+    результат: 'ok' | 'not_found' | 'processed'.
+    При 'processed' третьим значением возвращается метка админа, обработавшего отчёт."""
     new_status = "approved" if approve else "rejected"
     with closing(db()) as conn, conn:
         row = conn.execute(
@@ -127,8 +151,12 @@ def db_moderate(report_id: int, approve: bool):
             (new_status, report_id),
         )
         if cur.rowcount == 0:
-            return "processed", user_id, points
+            done = conn.execute(
+                "SELECT moderator FROM reports WHERE id = ?", (report_id,)
+            ).fetchone()
+            return "processed", user_id, (done[0] if done and done[0] else None)
 
+        conn.execute("UPDATE reports SET moderator = ? WHERE id = ?", (moderator, report_id))
         if approve:
             conn.execute(
                 """
@@ -138,6 +166,21 @@ def db_moderate(report_id: int, approve: bool):
                 (user_id, points),
             )
         return "ok", user_id, points
+
+
+def db_save_admin_message(report_id: int, chat_id: int, message_id: int) -> None:
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO report_messages (report_id, chat_id, message_id) VALUES (?, ?, ?)",
+            (report_id, chat_id, message_id),
+        )
+
+
+def db_get_admin_messages(report_id: int):
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT chat_id, message_id FROM report_messages WHERE report_id = ?", (report_id,)
+        ).fetchall()
 
 
 def db_get_user(user_id: int):
@@ -315,15 +358,21 @@ async def api_receive_report(
             f"💬 <b>Комментарий:</b> {html.escape(comment) or 'Отсутствует'}\n"
             f"📍 <b>Координаты:</b> {geo}"
         )
-        await bot.send_photo(
-            chat_id=ADMIN_ID,
-            photo=FSInputFile(file_path),
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=keyboard,
-        )
+        # каждому админу отдельно: если один недоступен, второй всё равно получит отчёт
+        for admin_id, label in ADMINS.items():
+            try:
+                msg = await bot.send_photo(
+                    chat_id=admin_id,
+                    photo=FSInputFile(file_path),
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+                await asyncio.to_thread(db_save_admin_message, report_id, admin_id, msg.message_id)
+            except Exception:
+                log.exception("Не удалось отправить отчёт админу %s (%s)", label, admin_id)
     except Exception:
-        log.exception("Не удалось отправить отчёт администратору")
+        log.exception("Не удалось подготовить отчёт для администраторов")
 
     return {"status": "success", "report_id": report_id}
 
@@ -354,7 +403,8 @@ async def api_get_stats():
 # ---------------------------------------------------------------- модерация
 @dp.callback_query(F.data.regexp(r"^(approve|reject)_report:\d+$"))
 async def handle_report_moderation(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    moderator = ADMINS.get(callback.from_user.id)
+    if moderator is None:
         await callback.answer("⛔ Нет доступа", show_alert=True)
         return
 
@@ -362,36 +412,50 @@ async def handle_report_moderation(callback: types.CallbackQuery):
     approve = prefix.startswith("approve")
     report_id = int(report_id_str)
 
-    result, user_id, points = await asyncio.to_thread(db_moderate, report_id, approve)
+    result, user_id, points = await asyncio.to_thread(db_moderate, report_id, approve, moderator)
 
     if result == "not_found":
         await callback.answer("❌ Отчёт не найден в базе данных!", show_alert=True)
         return
     if result == "processed":
-        await callback.answer("⚠️ Этот отчёт уже обработан", show_alert=True)
+        who = f" админом {points}" if points else ""
+        await callback.answer(f"⚠️ Этот отчёт уже обработан{who}", show_alert=True)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
         return
 
     if approve:
-        note = f"\n\n<b>✅ ОДОБРЕНО! Зачислено +{points} баллов.</b>"
+        note = f"\n\n<b>✅ ОДОБРЕНО админом {moderator}! Зачислено +{points} баллов.</b>"
         user_text = (
             f"🎉 <b>Ваш эко-отчёт #{report_id} одобрен!</b>\n"
             f"Вам зачислено <b>+{points} баллов</b>. Посмотреть свой статус можно в Профиле! 🏆"
         )
         await callback.answer("✅ Отчёт одобрен, баллы зачислены!")
     else:
-        note = "\n\n<b>❌ ОТКЛОНЕНО.</b>"
+        note = f"\n\n<b>❌ ОТКЛОНЕНО админом {moderator}.</b>"
         user_text = (
             f"❌ <b>Ваш эко-отчёт #{report_id} был отклонён модератором.</b>\n"
             "Попробуйте отправить более чёткое фото."
         )
         await callback.answer("❌ Отчёт отклонён.")
 
-    try:
-        # html_text сохраняет форматирование исходной подписи
-        base = callback.message.html_text if callback.message.caption else ""
-        await callback.message.edit_caption(caption=base + note, parse_mode="HTML", reply_markup=None)
-    except Exception:
-        log.exception("Не удалось обновить подпись сообщения")
+    # html_text сохраняет форматирование исходной подписи; подпись у обоих админов одинакова
+    base = callback.message.html_text if callback.message.caption else ""
+    targets = await asyncio.to_thread(db_get_admin_messages, report_id)
+    targets = set(targets) | {(callback.message.chat.id, callback.message.message_id)}
+    for chat_id, message_id in targets:
+        try:
+            await bot.edit_message_caption(
+                chat_id=chat_id,
+                message_id=message_id,
+                caption=base + note,
+                parse_mode="HTML",
+                reply_markup=None,
+            )
+        except Exception:
+            log.exception("Не удалось обновить сообщение у админа %s", chat_id)
 
     try:
         await bot.send_message(chat_id=user_id, text=user_text, parse_mode="HTML")
@@ -400,4 +464,4 @@ async def handle_report_moderation(callback: types.CallbackQuery):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8080))) 
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8080)))
