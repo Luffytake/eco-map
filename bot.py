@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl
 
 import uvicorn
 from aiogram import Bot, Dispatcher, F, types
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -107,7 +108,7 @@ def init_db() -> None:
             """
         )
         # поля для списка пользователей (старые базы дополняем)
-        for col in ("first_name TEXT", "started_at TEXT"):
+        for col in ("first_name TEXT", "started_at TEXT", "hidden INTEGER DEFAULT 0"):
             try:
                 conn.execute(f"ALTER TABLE users ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -135,14 +136,16 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_points ON users(points DESC)")
 
 
-def db_create_report(user_id, username, action_type, points, comment, photo_path, lat, lon) -> int:
+def db_create_report(user_id, username, action_type, points, comment, photo_path, lat, lon, first_name=None) -> int:
     with closing(db()) as conn, conn:
         conn.execute(
             """
-            INSERT INTO users (user_id, username, points) VALUES (?, ?, 0)
-            ON CONFLICT(user_id) DO UPDATE SET username = excluded.username
+            INSERT INTO users (user_id, username, points, first_name) VALUES (?, ?, 0, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                first_name = COALESCE(excluded.first_name, users.first_name)
             """,
-            (user_id, username, ),
+            (user_id, username, first_name),
         )
         cur = conn.execute(
             """
@@ -263,7 +266,8 @@ def db_user_card(user_id: int):
         u = conn.execute(
             """
             SELECT user_id, username, first_name, points,
-                   strftime('%d.%m.%Y %H:%M', started_at, '+5 hours')
+                   strftime('%d.%m.%Y %H:%M', started_at, '+5 hours'),
+                   COALESCE(hidden, 0)
             FROM users WHERE user_id = ?
             """,
             (user_id,),
@@ -279,7 +283,16 @@ def db_user_card(user_id: int):
     return {
         "user_id": u[0], "username": u[1], "first_name": u[2], "points": u[3],
         "started": u[4], "approved": approved, "pending": pending,
+        "hidden": bool(u[5]),
     }
+
+
+def db_set_hidden(user_id: int, hidden: bool) -> bool:
+    with closing(db()) as conn, conn:
+        cur = conn.execute(
+            "UPDATE users SET hidden = ? WHERE user_id = ?", (1 if hidden else 0, user_id)
+        )
+        return cur.rowcount > 0
 
 
 def db_adjust_points(user_id: int, delta: int, reason: str, admin_label: str):
@@ -318,6 +331,22 @@ def db_points_log(limit: int = 20, user_id: Optional[int] = None):
         return conn.execute(sql, args).fetchall()
 
 
+def db_users_without_name():
+    """Пользователи без имени из Telegram: сначала те, у кого больше баллов (топ)."""
+    with closing(db()) as conn:
+        return [r[0] for r in conn.execute(
+            "SELECT user_id FROM users WHERE first_name IS NULL ORDER BY points DESC"
+        ).fetchall()]
+
+
+def db_set_first_name(user_id: int, first_name: str) -> None:
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "UPDATE users SET first_name = ? WHERE user_id = ? AND first_name IS NULL",
+            (first_name, user_id),
+        )
+
+
 def db_get_user(user_id: int):
     with closing(db()) as conn:
         row = conn.execute("SELECT points FROM users WHERE user_id = ?", (user_id,)).fetchone()
@@ -331,7 +360,8 @@ def db_get_user(user_id: int):
 def db_leaderboard():
     with closing(db()) as conn:
         return conn.execute(
-            "SELECT user_id, username, points FROM users ORDER BY points DESC LIMIT 10"
+            "SELECT user_id, first_name, points, COALESCE(hidden, 0) FROM users "
+            "ORDER BY points DESC LIMIT 10"
         ).fetchall()
 
 
@@ -365,8 +395,10 @@ def verify_init_data(init_data: str):
 async def lifespan(_: FastAPI):
     init_db()
     polling_task = asyncio.create_task(start_telegram_bot())
+    names_task = asyncio.create_task(backfill_names())
     yield
     polling_task.cancel()
+    names_task.cancel()
     await bot.session.close()
 
 
@@ -378,6 +410,46 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+
+async def backfill_names() -> None:
+    """Один раз при запуске подтягивает имена из Telegram тем, у кого их ещё нет.
+    Тем, чьё имя получить нельзя (заблокировали бота, удалили аккаунт), ставится пустое
+    значение, чтобы не повторять попытку при каждом запуске; настоящее имя запишется,
+    когда человек снова нажмёт /start или отправит отчёт."""
+    try:
+        user_ids = await asyncio.to_thread(db_users_without_name)
+        if not user_ids:
+            return
+        log.info("Подтягиваю имена из Telegram для %d пользователей", len(user_ids))
+        done = 0
+        for uid in user_ids:
+            for attempt in range(3):
+                try:
+                    chat = await bot.get_chat(uid)
+                    name = (chat.first_name or "").strip()[:64]
+                    await asyncio.to_thread(db_set_first_name, uid, name)
+                    done += 1
+                    break
+                except TelegramRetryAfter as e:
+                    await asyncio.sleep(e.retry_after + 1)
+                except TelegramForbiddenError:
+                    await asyncio.to_thread(db_set_first_name, uid, "")
+                    break
+                except TelegramAPIError:
+                    # например «chat not found» — получить имя нельзя
+                    await asyncio.to_thread(db_set_first_name, uid, "")
+                    break
+                except Exception as e:
+                    # сетевой сбой — оставляем NULL, попробуем при следующем запуске
+                    log.warning("Имя пользователя %s не получено: %s", uid, e)
+                    break
+            await asyncio.sleep(0.05)  # укладываемся в лимиты Telegram
+        log.info("Имена подтянуты: %d из %d", done, len(user_ids))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("Ошибка при подтягивании имён")
 
 
 async def start_telegram_bot() -> None:
@@ -442,12 +514,14 @@ async def api_receive_report(
     photo: UploadFile = File(...),
 ):
     # --- кто отправитель
+    tg_first_name = None
     if init_data:
         tg_user, reason = verify_init_data(init_data)
         if not tg_user:
             log.warning("initData отклонён: %s", reason)
             raise HTTPException(401, f"Неверные данные Telegram: {reason}")
         user_id = int(tg_user["id"])
+        tg_first_name = (tg_user.get("first_name") or "").strip()[:64] or None
         username = tg_user.get("username") or tg_user.get("first_name") or username
     elif REQUIRE_INIT_DATA or user_id is None:
         raise HTTPException(401, "Нужна авторизация через Telegram")
@@ -482,7 +556,7 @@ async def api_receive_report(
 
     report_id = await asyncio.to_thread(
         db_create_report, user_id, username, action_type, points, comment,
-        file_path, latitude, longitude,
+        file_path, latitude, longitude, tg_first_name,
     )
 
     # --- уведомление админу
@@ -532,12 +606,12 @@ async def api_get_user(user_id: int):
 async def api_get_leaderboard():
     rows = await asyncio.to_thread(db_leaderboard)
     result = []
-    for rank, (user_id, username, points) in enumerate(rows, start=1):
-        if not username:
-            username = f"Активист #{user_id}"
-        elif not username.startswith(("@", "Активист", "Эко")):
-            username = f"@{username}"
-        result.append({"rank": rank, "username": username, "points": points})
+    for rank, (user_id, first_name, points, hidden) in enumerate(rows, start=1):
+        # в топе — имя из Telegram; скрытым и тем, у кого имени нет, — безликий ник
+        name = (first_name or "").strip()[:24]
+        if hidden or not name:
+            name = f"Эко Активист #{str(user_id)[-4:]}"
+        result.append({"rank": rank, "username": name, "points": points})
     return result
 
 
@@ -663,19 +737,27 @@ def _plain(username, first_name, user_id) -> str:
 
 
 def user_card_text(c: dict) -> str:
+    title = html.escape(c["first_name"] or c["username"] or f"ID {c['user_id']}")
+    uname = f" ({html.escape(c['username'])})" if c["username"] and c["username"] != c["first_name"] else ""
+    hidden = "\n🙈 <b>Скрыт из топа</b> (показывается как «Эко Активист»)" if c.get("hidden") else ""
     return (
-        f"👤 <b>{_name(c['username'], c['first_name'], c['user_id'])}</b>\n"
+        f"👤 <b>{title}</b>{uname}\n"
         f"🆔 <code>{c['user_id']}</code>\n"
         f"🏆 Баллы: <b>{c['points']}</b>\n"
         f"📋 Одобрено отчётов: {c['approved']} (на проверке: {c['pending']})\n"
         f"📅 Нажал /start: {c['started'] or '—'}"
+        f"{hidden}"
     )
 
 
-def user_card_kb(user_id: int) -> InlineKeyboardMarkup:
+def user_card_kb(user_id: int, hidden: bool = False) -> InlineKeyboardMarkup:
+    hide_btn = (
+        _btn("👁 Вернуть в топ", f"adm:unhide:{user_id}")
+        if hidden else _btn("🙈 Скрыть из топа", f"adm:hide:{user_id}")
+    )
     return InlineKeyboardMarkup(inline_keyboard=[
         [_btn("➕ Начислить", f"adm:add:{user_id}"), _btn("➖ Списать", f"adm:sub:{user_id}")],
-        [_btn("📜 История", f"adm:hist:{user_id}")],
+        [hide_btn, _btn("📜 История", f"adm:hist:{user_id}")],
         [_btn("⬅ К списку", "adm:users:0"), _btn("🏠 Меню", "adm:menu")],
     ])
 
@@ -731,7 +813,18 @@ async def handle_admin_panel(callback: types.CallbackQuery, state: FSMContext):
         if not card:
             await callback.answer("Пользователь не найден", show_alert=True)
             return
-        await _show(callback, user_card_text(card), user_card_kb(card["user_id"]))
+        await _show(callback, user_card_text(card), user_card_kb(card["user_id"], card["hidden"]))
+
+    elif action in ("hide", "unhide"):
+        user_id = int(arg)
+        ok = await asyncio.to_thread(db_set_hidden, user_id, action == "hide")
+        if not ok:
+            await callback.answer("Пользователь не найден", show_alert=True)
+            return
+        card = await asyncio.to_thread(db_user_card, user_id)
+        await _show(callback, user_card_text(card), user_card_kb(user_id, card["hidden"]))
+        await callback.answer("🙈 Скрыт из топа" if action == "hide" else "👁 Возвращён в топ")
+        return
 
     elif action in ("add", "sub"):
         user_id = int(arg)
@@ -829,7 +922,7 @@ async def admin_amount(message: types.Message, state: FSMContext):
 
     card = await asyncio.to_thread(db_user_card, user_id)
     await message.answer(
-        f"{note}\n\n{user_card_text(card)}", parse_mode="HTML", reply_markup=user_card_kb(user_id)
+        f"{note}\n\n{user_card_text(card)}", parse_mode="HTML", reply_markup=user_card_kb(user_id, card["hidden"])
     )
 
     if applied == 0:
@@ -863,4 +956,4 @@ async def admin_amount(message: types.Message, state: FSMContext):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8080))) 
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8080)))
