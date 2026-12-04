@@ -5,6 +5,7 @@ import html
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -14,7 +15,9 @@ from urllib.parse import parse_qsl
 
 import uvicorn
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
@@ -103,6 +106,26 @@ def init_db() -> None:
             )
             """
         )
+        # поля для списка пользователей (старые базы дополняем)
+        for col in ("first_name TEXT", "started_at TEXT"):
+            try:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass
+        # журнал всех изменений баллов
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS points_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                delta INTEGER,
+                reason TEXT,
+                admin_label TEXT,
+                created_at TEXT DEFAULT (datetime('now'))
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_log_user ON points_log(user_id)")
         # кто из админов обработал отчёт (для старых баз добавляем колонку)
         try:
             conn.execute("ALTER TABLE reports ADD COLUMN moderator TEXT")
@@ -159,6 +182,10 @@ def db_moderate(report_id: int, approve: bool, moderator: str):
         conn.execute("UPDATE reports SET moderator = ? WHERE id = ?", (moderator, report_id))
         if approve:
             conn.execute(
+                "INSERT INTO points_log (user_id, delta, reason, admin_label) VALUES (?, ?, ?, ?)",
+                (user_id, points, f"Отчёт #{report_id}", moderator),
+            )
+            conn.execute(
                 """
                 INSERT INTO users (user_id, points) VALUES (?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET points = points + excluded.points
@@ -181,6 +208,114 @@ def db_get_admin_messages(report_id: int):
         return conn.execute(
             "SELECT chat_id, message_id FROM report_messages WHERE report_id = ?", (report_id,)
         ).fetchall()
+
+
+def db_register_user(user_id: int, username: str, first_name: str) -> None:
+    """Запоминает каждого, кто нажал /start."""
+    with closing(db()) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO users (user_id, username, points, first_name, started_at)
+            VALUES (?, ?, 0, ?, datetime('now'))
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                first_name = excluded.first_name,
+                started_at = COALESCE(users.started_at, excluded.started_at)
+            """,
+            (user_id, username, first_name),
+        )
+
+
+USERS_PER_PAGE = 8
+
+
+def db_users_page(page: int):
+    with closing(db()) as conn:
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        rows = conn.execute(
+            """
+            SELECT user_id, username, first_name, points FROM users
+            ORDER BY COALESCE(started_at, '0') DESC, user_id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (USERS_PER_PAGE, page * USERS_PER_PAGE),
+        ).fetchall()
+    return total, rows
+
+
+def db_search_users(query: str):
+    q = query.strip().lstrip("@")
+    like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    uid = int(q) if q.isdigit() else -1
+    with closing(db()) as conn:
+        return conn.execute(
+            """
+            SELECT user_id, username, first_name, points FROM users
+            WHERE user_id = ? OR username LIKE ? ESCAPE '\\' OR first_name LIKE ? ESCAPE '\\'
+            ORDER BY points DESC LIMIT 10
+            """,
+            (uid, like, like),
+        ).fetchall()
+
+
+def db_user_card(user_id: int):
+    with closing(db()) as conn:
+        u = conn.execute(
+            """
+            SELECT user_id, username, first_name, points,
+                   strftime('%d.%m.%Y %H:%M', started_at, '+5 hours')
+            FROM users WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+        if not u:
+            return None
+        approved = conn.execute(
+            "SELECT COUNT(*) FROM reports WHERE user_id = ? AND status = 'approved'", (user_id,)
+        ).fetchone()[0]
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM reports WHERE user_id = ? AND status = 'pending'", (user_id,)
+        ).fetchone()[0]
+    return {
+        "user_id": u[0], "username": u[1], "first_name": u[2], "points": u[3],
+        "started": u[4], "approved": approved, "pending": pending,
+    }
+
+
+def db_adjust_points(user_id: int, delta: int, reason: str, admin_label: str):
+    """Начисляет (delta>0) или списывает (delta<0). Баллы не уходят ниже нуля.
+    Возвращает (новый_баланс, реально_применённое_изменение) или None, если пользователя нет."""
+    with closing(db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT points FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        if not row:
+            return None
+        old = row[0] or 0
+        new = max(0, old + delta)
+        applied = new - old
+        if applied != 0:
+            conn.execute("UPDATE users SET points = ? WHERE user_id = ?", (new, user_id))
+            conn.execute(
+                "INSERT INTO points_log (user_id, delta, reason, admin_label) VALUES (?, ?, ?, ?)",
+                (user_id, applied, reason, admin_label),
+            )
+        return new, applied
+
+
+def db_points_log(limit: int = 20, user_id: Optional[int] = None):
+    sql = """
+        SELECT strftime('%d.%m %H:%M', l.created_at, '+5 hours'), l.admin_label,
+               l.user_id, u.username, u.first_name, l.delta, l.reason
+        FROM points_log l LEFT JOIN users u ON u.user_id = l.user_id
+    """
+    args = []
+    if user_id is not None:
+        sql += " WHERE l.user_id = ?"
+        args.append(user_id)
+    sql += " ORDER BY l.id DESC LIMIT ?"
+    args.append(limit)
+    with closing(db()) as conn:
+        return conn.execute(sql, args).fetchall()
 
 
 def db_get_user(user_id: int):
@@ -258,7 +393,17 @@ async def start_telegram_bot() -> None:
 
 # ---------------------------------------------------------------- команды бота
 @dp.message(CommandStart())
-async def cmd_start(message: types.Message):
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    fu = message.from_user
+    try:
+        await asyncio.to_thread(
+            db_register_user, fu.id,
+            f"@{fu.username}" if fu.username else (fu.first_name or "Активист"),
+            fu.first_name or "",
+        )
+    except Exception:
+        log.exception("Не удалось сохранить пользователя при /start")
     name = html.escape(message.from_user.first_name or "друг")
     text = (
         f"👋 <b>Привет, {name}! Добро пожаловать в Eco Khujand!</b> 🌿\n\n"
@@ -268,12 +413,13 @@ async def cmd_start(message: types.Message):
         "🏆 <b>Ранги и достижения:</b> зарабатывай очки и расти от <i>Новичка</i> до <i>Эко-Героя</i>!\n\n"
         "Открывай мини-приложение через меню, чтобы начать! 👇"
     )
-    markup = None
+    rows = []
     if WEBAPP_URL.startswith("https://"):
-        markup = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="🌿 Открыть Eco Khujand", web_app=WebAppInfo(url=WEBAPP_URL))]]
-        )
-    elif WEBAPP_URL:
+        rows.append([InlineKeyboardButton(text="🌿 Открыть Eco Khujand", web_app=WebAppInfo(url=WEBAPP_URL))])
+    if fu.id in ADMINS:
+        rows.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="adm:menu")])
+    markup = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+    if WEBAPP_URL and not WEBAPP_URL.startswith("https://"):
         log.warning("WEBAPP_URL должен начинаться с https://, сейчас: %r", WEBAPP_URL)
     try:
         await message.answer(text, parse_mode="HTML", reply_markup=markup)
@@ -463,5 +609,258 @@ async def handle_report_moderation(callback: types.CallbackQuery):
         log.warning("Не удалось написать пользователю %s: %s", user_id, e)
 
 
+# ---------------------------------------------------------------- админ-панель
+class AdminStates(StatesGroup):
+    waiting_amount = State()
+    waiting_search = State()
+
+
+def _btn(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def _name(username, first_name, user_id) -> str:
+    return html.escape(username or first_name or f"ID {user_id}")
+
+
+def admin_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_btn("👥 Все пользователи", "adm:users:0")],
+        [_btn("🔎 Поиск пользователя", "adm:search")],
+        [_btn("📜 Журнал баллов", "adm:log")],
+    ])
+
+
+MENU_TEXT = "🛠 <b>Админ-панель</b>\nВыберите действие:"
+
+
+async def _show(callback: types.CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception as e:  # например «message is not modified»
+        log.debug("edit_text: %s", e)
+
+
+def users_list_kb(total: int, rows, page: int) -> InlineKeyboardMarkup:
+    kb = [
+        [_btn(f"{_plain(u, f, i)[:22]} · {p} XP", f"adm:u:{i}")]
+        for i, u, f, p in rows
+    ]
+    pages = max(1, -(-total // USERS_PER_PAGE))
+    nav = []
+    if page > 0:
+        nav.append(_btn("◀", f"adm:users:{page - 1}"))
+    nav.append(_btn(f"{page + 1}/{pages}", "adm:noop"))
+    if page + 1 < pages:
+        nav.append(_btn("▶", f"adm:users:{page + 1}"))
+    kb.append(nav)
+    kb.append([_btn("⬅ В меню", "adm:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def _plain(username, first_name, user_id) -> str:
+    return username or first_name or f"ID {user_id}"
+
+
+def user_card_text(c: dict) -> str:
+    return (
+        f"👤 <b>{_name(c['username'], c['first_name'], c['user_id'])}</b>\n"
+        f"🆔 <code>{c['user_id']}</code>\n"
+        f"🏆 Баллы: <b>{c['points']}</b>\n"
+        f"📋 Одобрено отчётов: {c['approved']} (на проверке: {c['pending']})\n"
+        f"📅 Нажал /start: {c['started'] or '—'}"
+    )
+
+
+def user_card_kb(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_btn("➕ Начислить", f"adm:add:{user_id}"), _btn("➖ Списать", f"adm:sub:{user_id}")],
+        [_btn("📜 История", f"adm:hist:{user_id}")],
+        [_btn("⬅ К списку", "adm:users:0"), _btn("🏠 Меню", "adm:menu")],
+    ])
+
+
+def format_log(rows) -> str:
+    if not rows:
+        return "Записей пока нет."
+    lines = []
+    for ts, admin, uid, uname, fname, delta, reason in rows:
+        lines.append(
+            f"{ts} · <b>{html.escape(admin or '?')}</b> · {_name(uname, fname, uid)} · "
+            f"<b>{delta:+d}</b>" + (f" · {html.escape(reason)}" if reason else "")
+        )
+    return "\n".join(lines)
+
+
+@dp.message(Command("admin"))
+async def cmd_admin(message: types.Message, state: FSMContext):
+    if message.from_user.id not in ADMINS:
+        return
+    await state.clear()
+    await message.answer(MENU_TEXT, parse_mode="HTML", reply_markup=admin_menu_kb())
+
+
+@dp.callback_query(F.data.startswith("adm:"))
+async def handle_admin_panel(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMINS:
+        await callback.answer("⛔ Нет доступа", show_alert=True)
+        return
+
+    parts = callback.data.split(":")
+    action = parts[1]
+    arg = parts[2] if len(parts) > 2 else None
+
+    if action == "noop":
+        await callback.answer()
+        return
+
+    if action == "menu":
+        await state.clear()
+        await _show(callback, MENU_TEXT, admin_menu_kb())
+
+    elif action == "users":
+        await state.clear()
+        total_pages_page = int(arg or 0)
+        total, rows = await asyncio.to_thread(db_users_page, max(0, total_pages_page))
+        text = f"👥 <b>Пользователи</b> (всего: {total})\nНажмите на пользователя, чтобы открыть карточку."
+        await _show(callback, text, users_list_kb(total, rows, max(0, total_pages_page)))
+
+    elif action == "u":
+        await state.clear()
+        card = await asyncio.to_thread(db_user_card, int(arg))
+        if not card:
+            await callback.answer("Пользователь не найден", show_alert=True)
+            return
+        await _show(callback, user_card_text(card), user_card_kb(card["user_id"]))
+
+    elif action in ("add", "sub"):
+        user_id = int(arg)
+        card = await asyncio.to_thread(db_user_card, user_id)
+        if not card:
+            await callback.answer("Пользователь не найден", show_alert=True)
+            return
+        await state.set_state(AdminStates.waiting_amount)
+        await state.update_data(user_id=user_id, sign=1 if action == "add" else -1)
+        verb = "начислить" if action == "add" else "списать"
+        await _show(
+            callback,
+            f"{user_card_text(card)}\n\n✏️ Сколько баллов <b>{verb}</b>? Отправьте число, "
+            "можно с причиной: <code>50 за уборку парка</code>",
+            InlineKeyboardMarkup(inline_keyboard=[[_btn("✖ Отмена", f"adm:u:{user_id}")]]),
+        )
+
+    elif action == "hist":
+        user_id = int(arg)
+        rows = await asyncio.to_thread(db_points_log, 15, user_id)
+        await _show(
+            callback,
+            "📜 <b>История баллов (последние 15)</b>\n\n" + format_log(rows),
+            InlineKeyboardMarkup(inline_keyboard=[[_btn("⬅ К карточке", f"adm:u:{user_id}")]]),
+        )
+
+    elif action == "log":
+        await state.clear()
+        rows = await asyncio.to_thread(db_points_log, 20, None)
+        await _show(
+            callback,
+            "📜 <b>Журнал баллов (последние 20)</b>\n\n" + format_log(rows),
+            InlineKeyboardMarkup(inline_keyboard=[[_btn("🏠 Меню", "adm:menu")]]),
+        )
+
+    elif action == "search":
+        await state.set_state(AdminStates.waiting_search)
+        await _show(
+            callback,
+            "🔎 Отправьте @username, имя или ID пользователя.",
+            InlineKeyboardMarkup(inline_keyboard=[[_btn("✖ Отмена", "adm:menu")]]),
+        )
+
+    await callback.answer()
+
+
+@dp.message(AdminStates.waiting_search, F.text)
+async def admin_search(message: types.Message, state: FSMContext):
+    if message.from_user.id not in ADMINS:
+        return
+    rows = await asyncio.to_thread(db_search_users, message.text)
+    if not rows:
+        await message.answer(
+            "Никого не нашёл. Попробуйте другой запрос или нажмите «Отмена».",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[_btn("✖ Отмена", "adm:menu")]]),
+        )
+        return
+    await state.clear()
+    kb = [[_btn(f"{_plain(u, f, i)[:22]} · {p} XP", f"adm:u:{i}")] for i, u, f, p in rows]
+    kb.append([_btn("🏠 Меню", "adm:menu")])
+    await message.answer(
+        f"Найдено: {len(rows)}", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb)
+    )
+
+
+@dp.message(AdminStates.waiting_amount, F.text)
+async def admin_amount(message: types.Message, state: FSMContext):
+    admin_label = ADMINS.get(message.from_user.id)
+    if admin_label is None:
+        return
+    m = re.match(r"^\s*(\d{1,6})\s*(.*)$", message.text, re.S)
+    if not m or int(m.group(1)) == 0:
+        await message.answer("Нужно целое число больше нуля, например: <code>50</code> или "
+                             "<code>50 за уборку</code>", parse_mode="HTML")
+        return
+
+    data = await state.get_data()
+    user_id, sign = data["user_id"], data["sign"]
+    delta = sign * int(m.group(1))
+    reason = m.group(2).strip()[:200]
+
+    result = await asyncio.to_thread(db_adjust_points, user_id, delta, reason, admin_label)
+    await state.clear()
+    if result is None:
+        await message.answer("Пользователь не найден.")
+        return
+    new_points, applied = result
+
+    if applied == 0:
+        note = "Баллы уже на нуле, изменений нет."
+    elif applied != delta:
+        note = f"Списано {abs(applied)} (баланс не может быть ниже 0)."
+    else:
+        note = "Готово ✅"
+
+    card = await asyncio.to_thread(db_user_card, user_id)
+    await message.answer(
+        f"{note}\n\n{user_card_text(card)}", parse_mode="HTML", reply_markup=user_card_kb(user_id)
+    )
+
+    if applied == 0:
+        return
+    who = _name(card["username"], card["first_name"], user_id)
+    reason_txt = f"\nПричина: {html.escape(reason)}" if reason else ""
+
+    # уведомление пользователю
+    try:
+        if applied > 0:
+            text = f"🏆 Администратор начислил вам <b>+{applied}</b> баллов.{reason_txt}\nВсего: <b>{new_points}</b>"
+        else:
+            text = f"⚠️ Администратор списал у вас <b>{abs(applied)}</b> баллов.{reason_txt}\nВсего: <b>{new_points}</b>"
+        await bot.send_message(chat_id=user_id, text=text, parse_mode="HTML")
+    except Exception as e:
+        log.warning("Не удалось написать пользователю %s: %s", user_id, e)
+
+    # уведомление второму админу
+    for other_id in ADMINS:
+        if other_id == message.from_user.id:
+            continue
+        try:
+            await bot.send_message(
+                chat_id=other_id,
+                text=f"ℹ️ Админ <b>{admin_label}</b>: {who} <b>{applied:+d}</b> баллов "
+                     f"(итого {new_points}).{reason_txt}",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            log.warning("Не удалось уведомить админа %s: %s", other_id, e)
+
+
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8080)))
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8080))) 
