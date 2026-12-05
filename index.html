@@ -16,6 +16,8 @@
 
     <style>
         :root {
+            color-scheme: dark;
+            --card: #1c1c1c;
             --bg: #101210;
             --surface: #1a1d1a;
             --surface-2: #232723;
@@ -380,6 +382,94 @@
             transition: width 0.4s ease;
         }
 
+
+        /* ---------- События ---------- */
+        .events-wrap { width: 100%; max-width: 520px; margin: 0 auto; padding: 16px; }
+        .events-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+        .events-head h1 { font-size: 28px; font-weight: 800; letter-spacing: -.3px; }
+        .create-btn {
+            display: flex; align-items: center; gap: 6px;
+            background: var(--surface-2); color: var(--green);
+            border: 1px solid var(--border); border-radius: 14px;
+            padding: 10px 16px; font-size: 15px; font-weight: 600; cursor: pointer;
+        }
+        .create-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2.2; stroke-linecap: round; }
+        .seg {
+            display: flex; background: var(--surface); border: 1px solid var(--border);
+            border-radius: 14px; padding: 4px; margin-bottom: 16px;
+        }
+        .seg-btn {
+            flex: 1; background: none; border: none; color: var(--muted);
+            padding: 10px 0; border-radius: 10px; font-size: 15px; font-weight: 600; cursor: pointer;
+            transition: background .15s, color .15s;
+        }
+        .seg-btn.active { background: #2f3a30; color: var(--text); }
+        .events-empty { color: var(--muted); text-align: center; padding: 40px 10px; font-size: 14px; line-height: 1.5; }
+
+        .event-card {
+            background: var(--card); border: 1px solid var(--border);
+            border-radius: 16px; padding: 14px 16px 12px; margin-bottom: 12px;
+        }
+        .ev-badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+        .badge {
+            font-size: 13px; font-weight: 600; padding: 4px 11px; border-radius: 9px;
+            background: #2a2e2a; color: #d4d8d4; line-height: 1.3;
+        }
+        .badge-cat  { background: rgba(76,175,80,.16); color: var(--green); }
+        .badge-off  { background: #3a3d3a; color: #e6e9e6; }
+        .badge-warn { background: rgba(255,179,0,.15); color: #ffb300; }
+        .badge-bad  { background: rgba(255,82,82,.15); color: var(--red); }
+        .ev-title { font-size: 19px; font-weight: 800; line-height: 1.25; margin-bottom: 8px; word-break: break-word; }
+        .ev-row { display: flex; align-items: flex-start; gap: 9px; color: var(--muted); font-size: 15px; margin-bottom: 5px; }
+        .ev-row svg { width: 17px; height: 17px; flex-shrink: 0; margin-top: 2px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+        .ev-row span { word-break: break-word; }
+        .ev-desc { color: #8b948b; font-size: 13.5px; line-height: 1.45; margin: 6px 0 2px; white-space: pre-wrap; word-break: break-word;
+                   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+        .event-card.open .ev-desc { display: block; }
+        .ev-note { color: var(--muted); font-size: 13px; margin-top: 6px; }
+        .ev-foot {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px;
+        }
+        .ev-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; color: var(--muted); font-size: 14px; min-width: 0; }
+        .ev-meta .m { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+        .ev-meta svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+        .ev-meta .reward { color: var(--green); }
+        .ev-meta .reward i { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; }
+        .join-btn {
+            flex-shrink: 0; min-width: 96px; padding: 9px 18px; border-radius: 22px;
+            background: var(--green); color: #fff; border: 1px solid var(--green);
+            font-size: 15px; font-weight: 700; cursor: pointer;
+        }
+        .join-btn.joined { background: transparent; color: var(--text); border-color: #4a504a; }
+        .join-btn:disabled { background: #2a2e2a; border-color: #3a3f3a; color: var(--muted); cursor: default; }
+
+        /* окно создания события */
+        #event-modal {
+            position: fixed; inset: 0; z-index: 5000; display: none;
+            background: rgba(0,0,0,.62); align-items: flex-end; justify-content: center;
+        }
+        #event-modal.show { display: flex; }
+        .sheet {
+            background: var(--card); width: 100%; max-width: 520px; max-height: 92%;
+            overflow-y: auto; border-radius: 20px 20px 0 0; border: 1px solid var(--border); border-bottom: none;
+            padding: 18px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+            animation: sheetUp .22s ease-out;
+        }
+        @keyframes sheetUp { from { transform: translateY(40px); opacity: 0; } to { transform: none; opacity: 1; } }
+        .sheet-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+        .sheet-head h2 { margin: 0; }
+        .sheet-close { background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+                       width: 34px; height: 34px; border-radius: 50%; font-size: 16px; cursor: pointer; }
+        textarea {
+            width: 100%; padding: 12px; margin-bottom: 14px; border-radius: 10px;
+            border: 1px solid var(--border); background-color: var(--surface-2);
+            color: var(--text); font-size: 14px; resize: none; min-height: 84px;
+        }
+        .hint { font-size: 12px; color: var(--muted); margin: -8px 0 14px; line-height: 1.4; }
+        .row2 { display: flex; gap: 10px; }
+        .row2 > div { flex: 1; min-width: 0; }
+
         /* ---------- Нижняя навигация ---------- */
         .nav-bar {
             display: flex;
@@ -458,6 +548,23 @@
             </div>
         </div>
 
+        <!-- Вкладка: События -->
+        <div id="tab-events" class="tab-content">
+            <div class="events-wrap">
+                <div class="events-head">
+                    <h1>События</h1>
+                    <button class="create-btn" onclick="openEventForm()">
+                        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Создать
+                    </button>
+                </div>
+                <div class="seg">
+                    <button class="seg-btn active" data-filter="upcoming">Предстоящие</button>
+                    <button class="seg-btn" data-filter="mine">Мои</button>
+                </div>
+                <div id="events-list"></div>
+            </div>
+        </div>
+
         <!-- Вкладка 3: Профиль -->
         <div id="tab-profile" class="tab-content">
             <div class="profile-wrapper">
@@ -500,6 +607,37 @@
         </div>
     </div>
 
+    <!-- Окно создания события -->
+    <div id="event-modal" onclick="if (event.target === this) closeEventForm()">
+        <div class="sheet">
+            <div class="sheet-head">
+                <h2>Новое событие</h2>
+                <button class="sheet-close" onclick="closeEventForm()" aria-label="Закрыть">✕</button>
+            </div>
+
+            <label for="ev-category">Категория *</label>
+            <select id="ev-category"></select>
+
+            <label for="ev-title">Название (необязательно)</label>
+            <input type="text" id="ev-title" maxlength="60" placeholder="Например: Плогинг вдоль Сырдарьи">
+
+            <label for="ev-datetime">Дата и время *</label>
+            <input type="datetime-local" id="ev-datetime">
+
+            <label for="ev-location">Место / ориентир *</label>
+            <input type="text" id="ev-location" maxlength="100" placeholder="Например: Набережная у Стеллы">
+
+            <label for="ev-desc">Описание</label>
+            <textarea id="ev-desc" maxlength="500" placeholder="Что нужно взять, как добраться, кому подойдёт…"></textarea>
+
+            <label for="ev-max">Лимит участников (необязательно)</label>
+            <input type="number" id="ev-max" min="1" max="1000" inputmode="numeric" placeholder="Без лимита">
+            <div class="hint">Событие появится в ленте после проверки администратором. Баллы участникам начисляются после завершения события.</div>
+
+            <button class="action-btn" id="ev-submit" onclick="submitEvent()">Отправить на проверку</button>
+        </div>
+    </div>
+
     <!-- Нижняя панель навигации -->
     <div class="nav-bar">
         <button class="nav-item active" data-tab="map" onclick="switchTab('map')">
@@ -509,6 +647,10 @@
         <button class="nav-item" data-tab="report" onclick="switchTab('report')">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
             Отчёт
+        </button>
+        <button class="nav-item" data-tab="events" onclick="switchTab('events')">
+            <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>
+            События
         </button>
         <button class="nav-item" data-tab="profile" onclick="switchTab('profile')">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6 8-6s8 2 8 6"/></svg>
@@ -576,6 +718,7 @@
             if (tabName === 'map') setTimeout(() => map.invalidateSize(), 100);
             if (tabName === 'profile') loadProfile();
             if (tabName === 'leaderboard') loadLeaderboard();
+            if (tabName === 'events') loadEvents();
         }
 
         // ---------- рейтинг
@@ -1052,6 +1195,238 @@
             } finally {
                 submitBtn.disabled = false;
                 submitBtn.innerText = "Отправить на проверку";
+            }
+        }
+
+
+        // ======================================================
+        //  СОБЫТИЯ
+        // ======================================================
+        const EVENT_CATEGORIES = [
+            "Плогинг", "Субботник", "Посадка деревьев", "Уборка берега",
+            "Полив и уход за растениями", "Сбор вторсырья", "Сбор пластика",
+            "Сбор макулатуры", "Сбор батареек и электроники", "Своп-вечеринка",
+            "Эко-лекция", "Мастер-класс", "Эко-квест", "Эко-кинопоказ",
+            "Социальная акция", "Встреча волонтёров", "Другое"
+        ];
+        const MONTHS = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+
+        const ICON_CAL = '<svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>';
+        const ICON_PIN = '<svg viewBox="0 0 24 24"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21Z"/><circle cx="12" cy="9.5" r="2.5"/></svg>';
+        const ICON_USERS = '<svg viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.5"/><path d="M2.5 20c0-3.6 2.9-5.5 6.5-5.5s6.5 1.9 6.5 5.5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 6.6M18.5 14.8c1.9.7 3 2.4 3 5.2"/></svg>';
+
+        let eventsFilter = 'upcoming';
+        let eventsData = [];
+        let eventsSeq = 0;
+
+        function plural(n, one, few, many) {
+            const m10 = n % 10, m100 = n % 100;
+            if (m10 === 1 && m100 !== 11) return one;
+            if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+            return many;
+        }
+
+        // 'YYYY-MM-DD HH:MM' (местное время) -> '12 дек, 10:00'
+        function fmtEventDate(s) {
+            const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(s || '');
+            if (!m) return esc(s || '');
+            const year = (+m[1] !== new Date().getFullYear()) ? ` ${m[1]}` : '';
+            return `${+m[3]} ${MONTHS[+m[2] - 1]}${year}, ${m[4]}:${m[5]}`;
+        }
+
+        async function errText(res) {
+            try { const j = await res.json(); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : 'Ошибка данных'; } catch (_) {}
+            return `Ошибка сервера (${res.status})`;
+        }
+
+        function haptic(kind) { try { tg?.HapticFeedback?.notificationOccurred(kind); } catch (_) {} }
+
+        document.querySelectorAll('.seg-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                if (eventsFilter === btn.dataset.filter) return;
+                setEventsFilter(btn.dataset.filter);
+            });
+        });
+
+        function setEventsFilter(f) {
+            eventsFilter = f;
+            document.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.filter === f));
+            loadEvents();
+        }
+
+        async function loadEvents() {
+            const list = document.getElementById('events-list');
+            if (!initData) {
+                list.innerHTML = '<div class="events-empty">Откройте приложение через Telegram-бота, чтобы видеть события.</div>';
+                return;
+            }
+            const seq = ++eventsSeq;
+            list.innerHTML = '<div class="events-empty">Загрузка…</div>';
+            try {
+                const res = await fetch(`${SERVER_URL}/api/events?filter=${eventsFilter}`, { headers: { 'X-Init-Data': initData } });
+                if (!res.ok) throw new Error(await errText(res));
+                const data = await res.json();
+                if (seq !== eventsSeq) return;      // пришёл ответ на устаревший запрос
+                eventsData = data;
+                renderEvents();
+            } catch (e) {
+                if (seq !== eventsSeq) return;
+                list.innerHTML = `<div class="events-empty" style="color:var(--red)">Не удалось загрузить события.<br>${esc(e.message)}</div>`;
+            }
+        }
+
+        function eventCard(ev) {
+            let badges = `<span class="badge badge-cat">${esc(ev.category)}</span>`;
+            if (ev.official) badges += '<span class="badge badge-off">Официальное</span>';
+            if (ev.status === 'pending') badges += '<span class="badge badge-warn">На рассмотрении</span>';
+            if (ev.status === 'rejected') badges += '<span class="badge badge-bad">Отклонено</span>';
+            if (ev.status === 'finished') badges += '<span class="badge badge-off">Завершено</span>';
+
+            const count = ev.max_participants
+                ? `${ev.participants}/${ev.max_participants} участников`
+                : `${ev.participants} ${plural(ev.participants, 'участник', 'участника', 'участников')}`;
+
+            let note = '', btn = '';
+            if (ev.status === 'pending') note = '<div class="ev-note">⏳ Событие рассматривается администратором. После одобрения оно появится в ленте.</div>';
+            else if (ev.status === 'rejected') note = '<div class="ev-note">Администратор отклонил это событие.</div>';
+            else if (ev.status === 'approved') {
+                const full = ev.max_participants && ev.participants >= ev.max_participants && !ev.joined;
+                if (ev.joined) btn = `<button class="join-btn joined" data-id="${ev.id}" title="Нажмите, чтобы отменить запись">Иду ✓</button>`;
+                else if (full) btn = '<button class="join-btn" disabled>Мест нет</button>';
+                else btn = `<button class="join-btn" data-id="${ev.id}">Пойду</button>`;
+            }
+
+            return `
+            <div class="event-card" data-id="${ev.id}">
+                <div class="ev-badges">${badges}</div>
+                <div class="ev-title">${esc(ev.title)}</div>
+                <div class="ev-row">${ICON_CAL}<span>${fmtEventDate(ev.starts_at)}</span></div>
+                <div class="ev-row">${ICON_PIN}<span>${esc(ev.location)}</span></div>
+                ${ev.description ? `<div class="ev-desc">${esc(ev.description)}</div>` : ''}
+                ${note}
+                <div class="ev-foot">
+                    <div class="ev-meta">
+                        <span class="m">${ICON_USERS}${count}</span>
+                        <span class="m reward"><i></i>+${Number(ev.points)} ${plural(ev.points, 'балл', 'балла', 'баллов')}</span>
+                    </div>
+                    ${btn}
+                </div>
+            </div>`;
+        }
+
+        function renderEvents() {
+            const list = document.getElementById('events-list');
+            if (!eventsData.length) {
+                list.innerHTML = eventsFilter === 'mine'
+                    ? '<div class="events-empty">Здесь появятся события, на которые вы записались или которые создали.</div>'
+                    : '<div class="events-empty">Пока нет предстоящих событий.<br>Создайте своё — нажмите «Создать».</div>';
+                return;
+            }
+            list.innerHTML = eventsData.map(eventCard).join('');
+        }
+
+        // клики по ленте: кнопка «Пойду» / раскрытие описания
+        document.getElementById('events-list').addEventListener('click', (e) => {
+            const btn = e.target.closest('.join-btn');
+            if (btn) {
+                if (!btn.disabled) toggleJoin(+btn.dataset.id, btn);
+                return;
+            }
+            const card = e.target.closest('.event-card');
+            if (card) card.classList.toggle('open');
+        });
+
+        async function toggleJoin(id, btn) {
+            btn.disabled = true;
+            try {
+                const res = await fetch(`${SERVER_URL}/api/events/${id}/toggle-join`, {
+                    method: 'POST', headers: { 'X-Init-Data': initData }
+                });
+                if (!res.ok) throw new Error(await errText(res));
+                const data = await res.json();
+                const ev = eventsData.find(x => x.id === id);
+                if (ev) {
+                    ev.joined = data.joined;
+                    ev.participants = data.participants;
+                    // во вкладке «Мои» убираем событие, от которого человек отписался (если оно не его собственное)
+                    if (eventsFilter === 'mine' && !ev.joined && !ev.mine) {
+                        eventsData = eventsData.filter(x => x.id !== id);
+                    }
+                }
+                haptic('success');
+                renderEvents();
+            } catch (e) {
+                haptic('error');
+                notify(e.message);
+                loadEvents();           // состояние могло измениться (мест нет, событие удалено…)
+            }
+        }
+
+        // ---------- форма создания
+        function pad2(n) { return String(n).padStart(2, '0'); }
+        function toLocalInput(d) {
+            return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+        }
+
+        function openEventForm() {
+            if (!initData) { notify("Откройте приложение через Telegram-бота."); return; }
+            const sel = document.getElementById('ev-category');
+            if (!sel.options.length) {
+                sel.innerHTML = '<option value="" disabled selected>Выберите категорию…</option>' +
+                    EVENT_CATEGORIES.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+            }
+            document.getElementById('ev-datetime').min = toLocalInput(new Date());
+            document.getElementById('event-modal').classList.add('show');
+        }
+
+        function closeEventForm() {
+            document.getElementById('event-modal').classList.remove('show');
+        }
+
+        async function submitEvent() {
+            const category = document.getElementById('ev-category').value;
+            const title = document.getElementById('ev-title').value.trim();
+            const dt = document.getElementById('ev-datetime').value;
+            const location = document.getElementById('ev-location').value.trim();
+            const description = document.getElementById('ev-desc').value.trim();
+            const maxRaw = document.getElementById('ev-max').value.trim();
+
+            if (!category) { notify("Выберите категорию из списка."); return; }
+            if (!dt) { notify("Укажите дату и время."); return; }
+            if (new Date(dt) <= new Date()) { notify("Дата и время должны быть в будущем."); return; }
+            if (!location) { notify("Укажите место или ориентир."); return; }
+            let max = null;
+            if (maxRaw) {
+                max = parseInt(maxRaw, 10);
+                if (!(max >= 1 && max <= 1000)) { notify("Лимит участников: от 1 до 1000."); return; }
+            }
+
+            const btn = document.getElementById('ev-submit');
+            btn.disabled = true;
+            btn.innerText = "Отправка...";
+            try {
+                const res = await fetch(`${SERVER_URL}/api/events`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-Init-Data': initData },
+                    body: JSON.stringify({ title, category, starts_at: dt, location, description, max_participants: max })
+                });
+                if (!res.ok) throw new Error(await errText(res));
+                const data = await res.json();
+
+                closeEventForm();
+                ['ev-title', 'ev-datetime', 'ev-location', 'ev-desc', 'ev-max'].forEach(id => document.getElementById(id).value = '');
+                document.getElementById('ev-category').selectedIndex = 0;
+                haptic('success');
+                notify(data.status === 'approved'
+                    ? "Событие опубликовано!"
+                    : "Событие отправлено на рассмотрение администратору. После одобрения оно появится в ленте.");
+                setEventsFilter('mine');     // обновляем список — там видно статус «На рассмотрении»
+            } catch (e) {
+                haptic('error');
+                notify(e.message);
+            } finally {
+                btn.disabled = false;
+                btn.innerText = "Отправить на проверку";
             }
         }
 
