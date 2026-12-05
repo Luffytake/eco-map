@@ -10,6 +10,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager, closing
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import parse_qsl
 
@@ -25,8 +26,9 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     WebAppInfo,
 )
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 # ---------------------------------------------------------------- настройки
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()          # только из переменных Railway
@@ -132,6 +134,48 @@ def init_db() -> None:
             conn.execute("ALTER TABLE reports ADD COLUMN moderator TEXT")
         except sqlite3.OperationalError:
             pass
+        # события
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                creator_id INTEGER,
+                creator_name TEXT,
+                category TEXT,
+                title TEXT,
+                starts_at TEXT,              -- местное время Худжанда, 'YYYY-MM-DD HH:MM'
+                location TEXT,
+                description TEXT,
+                max_participants INTEGER,
+                points INTEGER DEFAULT 0,
+                official INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'pending',   -- pending | approved | rejected | finished
+                moderator TEXT,
+                created_at TEXT DEFAULT (datetime('now'))
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS event_participants (
+                event_id INTEGER,
+                user_id INTEGER,
+                joined_at TEXT DEFAULT (datetime('now')),
+                PRIMARY KEY (event_id, user_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS event_messages (
+                event_id INTEGER,
+                chat_id INTEGER,
+                message_id INTEGER,
+                PRIMARY KEY (event_id, chat_id)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_status ON events(status, starts_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_user ON reports(user_id, status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_points ON users(points DESC)")
 
@@ -701,6 +745,7 @@ def admin_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [_btn("👥 Все пользователи", "adm:users:0")],
         [_btn("🔎 Поиск пользователя", "adm:search")],
+        [_btn("📅 События", "adm:evs:0")],
         [_btn("📜 Журнал баллов", "adm:log")],
     ])
 
@@ -788,6 +833,7 @@ async def handle_admin_panel(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer("⛔ Нет доступа", show_alert=True)
         return
 
+    label = ADMINS[callback.from_user.id]
     parts = callback.data.split(":")
     action = parts[1]
     arg = parts[2] if len(parts) > 2 else None
@@ -859,6 +905,85 @@ async def handle_admin_panel(callback: types.CallbackQuery, state: FSMContext):
             "📜 <b>Журнал баллов (последние 20)</b>\n\n" + format_log(rows),
             InlineKeyboardMarkup(inline_keyboard=[[_btn("🏠 Меню", "adm:menu")]]),
         )
+
+    elif action == "evs":
+        await state.clear()
+        page = max(0, int(arg or 0))
+        total, rows = await asyncio.to_thread(db_admin_events, page)
+        text = (f"📅 <b>События</b> (всего: {total})\n"
+                "⏳ на проверке · ✅ идёт набор · 🏁 завершено · ❌ отклонено")
+        await _show(callback, text, events_list_kb(total, rows, page))
+
+    elif action == "ev":
+        await show_event_card(callback, int(arg))
+
+    elif action in ("evok", "evno"):
+        result, ev = await moderate_event(int(arg), action == "evok", label)
+        if result == "not_found":
+            await callback.answer("Событие не найдено", show_alert=True)
+            return
+        toast = ("⚠️ Уже обработано" if result == "processed"
+                 else ("✅ Опубликовано" if action == "evok" else "❌ Отклонено"))
+        await show_event_card(callback, int(arg))
+        await callback.answer(toast)
+        return
+
+    elif action == "evfin":
+        ev = await asyncio.to_thread(db_get_event, int(arg))
+        if not ev:
+            await callback.answer("Событие не найдено", show_alert=True)
+            return
+        text = (f"🏁 Завершить «{html.escape(ev['title'])}» и начислить по <b>+{ev['points']}</b> баллов "
+                f"каждому из <b>{ev['participants']}</b> записавшихся?\n\nСделать это можно только один раз.")
+        await _show(callback, text, InlineKeyboardMarkup(inline_keyboard=[
+            [_btn("✅ Да, начислить", f"adm:evfinok:{ev['id']}")],
+            [_btn("✖ Отмена", f"adm:ev:{ev['id']}")],
+        ]))
+
+    elif action == "evfinok":
+        res = await asyncio.to_thread(db_finish_event, int(arg), label)
+        if res is None:
+            await callback.answer("Событие не найдено", show_alert=True)
+            return
+        if res[0] == "processed":
+            await callback.answer("⚠️ Событие уже завершено или не опубликовано", show_alert=True)
+            await show_event_card(callback, int(arg))
+            return
+        _, uids, points, title = res
+        if uids and points:
+            spawn(notify_users(
+                uids,
+                f"🏁 Событие «{html.escape(title)}» завершено. Вам начислено <b>+{points}</b> баллов! 🏆",
+            ))
+        await show_event_card(callback, int(arg))
+        await callback.answer(f"🏁 Готово: +{points} × {len(uids)}")
+        return
+
+    elif action == "evdel":
+        ev = await asyncio.to_thread(db_get_event, int(arg))
+        if not ev:
+            await callback.answer("Событие не найдено", show_alert=True)
+            return
+        warn = ""
+        if ev["status"] == "approved" and ev["participants"]:
+            warn = f"\n{ev['participants']} записавшихся получат уведомление об отмене."
+        await _show(callback, f"🗑 Удалить «{html.escape(ev['title'])}»?{warn}", InlineKeyboardMarkup(inline_keyboard=[
+            [_btn("🗑 Да, удалить", f"adm:evdelok:{ev['id']}")],
+            [_btn("✖ Отмена", f"adm:ev:{ev['id']}")],
+        ]))
+
+    elif action == "evdelok":
+        res = await asyncio.to_thread(db_delete_event, int(arg))
+        if res is None:
+            await callback.answer("Событие уже удалено", show_alert=True)
+        else:
+            ev, uids = res
+            if ev["status"] == "approved" and uids:
+                spawn(notify_users(uids, f"❌ Событие «{html.escape(ev['title'])}» отменено администратором."))
+            await callback.answer("🗑 Удалено")
+        total, rows = await asyncio.to_thread(db_admin_events, 0)
+        await _show(callback, f"📅 <b>События</b> (всего: {total})", events_list_kb(total, rows, 0))
+        return
 
     elif action == "search":
         await state.set_state(AdminStates.waiting_search)
@@ -953,6 +1078,533 @@ async def admin_amount(message: types.Message, state: FSMContext):
             )
         except Exception as e:
             log.warning("Не удалось уведомить админа %s: %s", other_id, e)
+
+
+
+# ================================================================ СОБЫТИЯ
+EVENT_TZ_HOURS = int(os.getenv("EVENT_TZ_OFFSET_HOURS", "5"))  # Худжанд = UTC+5
+EVENT_GRACE_HOURS = 3        # сколько часов после начала событие ещё считается «предстоящим»
+MAX_PENDING_EVENTS = 3       # сколько своих событий человек может держать «на рассмотрении»
+
+# категория -> награда (баллы начисляются участникам, когда админ завершает событие)
+EVENT_CATEGORIES = {
+    "Плогинг": 25,
+    "Субботник": 15,
+    "Посадка деревьев": 25,
+    "Уборка берега": 25,
+    "Полив и уход за растениями": 10,
+    "Сбор вторсырья": 15,
+    "Сбор пластика": 15,
+    "Сбор макулатуры": 15,
+    "Сбор батареек и электроники": 15,
+    "Своп-вечеринка": 10,
+    "Эко-лекция": 10,
+    "Мастер-класс": 10,
+    "Эко-квест": 10,
+    "Эко-кинопоказ": 10,
+    "Социальная акция": 15,
+    "Встреча волонтёров": 10,
+    "Другое": 10,
+}
+
+STATUS_LABEL = {
+    "pending": "⏳ на рассмотрении",
+    "approved": "✅ опубликовано",
+    "finished": "🏁 завершено",
+    "rejected": "❌ отклонено",
+}
+STATUS_ICON = {"pending": "⏳", "approved": "✅", "finished": "🏁", "rejected": "❌"}
+EVENTS_PER_PAGE = 8
+
+
+def now_local() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=EVENT_TZ_HOURS)
+
+
+def ts(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def fmt_dt_ru(starts_at: str) -> str:
+    try:
+        return datetime.strptime(starts_at, "%Y-%m-%d %H:%M").strftime("%d.%m.%Y %H:%M")
+    except ValueError:
+        return starts_at
+
+
+EVENT_SELECT = """
+    SELECT e.id, e.category, e.title, e.starts_at, e.location, e.description,
+           e.max_participants, e.points, e.official, e.status, e.creator_id, e.creator_name,
+           (SELECT COUNT(*) FROM event_participants p WHERE p.event_id = e.id),
+           EXISTS(SELECT 1 FROM event_participants p WHERE p.event_id = e.id AND p.user_id = :uid),
+           e.moderator
+    FROM events e
+"""
+
+
+def _event_dict(r) -> dict:
+    return {
+        "id": r[0], "category": r[1], "title": r[2], "starts_at": r[3], "location": r[4],
+        "description": r[5] or "", "max_participants": r[6], "points": r[7] or 0,
+        "official": bool(r[8]), "status": r[9], "creator_id": r[10], "creator_name": r[11],
+        "participants": r[12], "joined": bool(r[13]), "moderator": r[14],
+    }
+
+
+def db_create_event(creator_id, creator_name, category, title, starts_at, location,
+                    description, max_participants, points, official, status) -> int:
+    with closing(db()) as conn, conn:
+        cur = conn.execute(
+            """
+            INSERT INTO events (creator_id, creator_name, category, title, starts_at, location,
+                                description, max_participants, points, official, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (creator_id, creator_name, category, title, starts_at, location, description,
+             max_participants, points, 1 if official else 0, status),
+        )
+        return cur.lastrowid
+
+
+def db_count_pending_events(creator_id: int) -> int:
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM events WHERE creator_id = ? AND status = 'pending'", (creator_id,)
+        ).fetchone()[0]
+
+
+def db_get_event(event_id: int, user_id: int = 0):
+    with closing(db()) as conn:
+        r = conn.execute(EVENT_SELECT + " WHERE e.id = :id", {"uid": user_id, "id": event_id}).fetchone()
+    return _event_dict(r) if r else None
+
+
+def db_list_events(user_id: int, mode: str):
+    cutoff = ts(now_local() - timedelta(hours=EVENT_GRACE_HOURS))
+    with closing(db()) as conn:
+        if mode == "mine":
+            rows = conn.execute(
+                EVENT_SELECT + """
+                WHERE e.creator_id = :uid
+                   OR (e.status IN ('approved', 'finished') AND EXISTS(
+                        SELECT 1 FROM event_participants p WHERE p.event_id = e.id AND p.user_id = :uid))
+                ORDER BY e.starts_at DESC LIMIT 50
+                """,
+                {"uid": user_id},
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                EVENT_SELECT + """
+                WHERE e.status = 'approved' AND e.starts_at >= :cutoff
+                ORDER BY e.starts_at ASC LIMIT 100
+                """,
+                {"uid": user_id, "cutoff": cutoff},
+            ).fetchall()
+    out = []
+    for r in rows:
+        d = _event_dict(r)
+        d["mine"] = d["creator_id"] == user_id
+        for k in ("creator_id", "creator_name", "moderator"):   # лишнее наружу не отдаём
+            d.pop(k)
+        out.append(d)
+    return out
+
+
+def db_toggle_join(event_id: int, user_id: int, username: str, first_name: str):
+    """Возвращает (результат, записан_ли, число_участников).
+    результат: ok | not_found | closed | ended | full"""
+    cutoff = ts(now_local() - timedelta(hours=EVENT_GRACE_HOURS))
+    with closing(db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ev = conn.execute(
+            "SELECT status, starts_at, max_participants FROM events WHERE id = ?", (event_id,)
+        ).fetchone()
+        if not ev:
+            return "not_found", False, 0
+        status, starts_at, max_p = ev
+        if status != "approved":
+            return "closed", False, 0
+        already = conn.execute(
+            "SELECT 1 FROM event_participants WHERE event_id = ? AND user_id = ?", (event_id, user_id)
+        ).fetchone()
+        if already:
+            conn.execute(
+                "DELETE FROM event_participants WHERE event_id = ? AND user_id = ?", (event_id, user_id)
+            )
+            joined = False
+        else:
+            if starts_at < cutoff:
+                return "ended", False, 0
+            count = conn.execute(
+                "SELECT COUNT(*) FROM event_participants WHERE event_id = ?", (event_id,)
+            ).fetchone()[0]
+            if max_p and count >= max_p:
+                return "full", False, count
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_id, username, points, first_name) VALUES (?, ?, 0, ?)",
+                (user_id, username, first_name),
+            )
+            conn.execute(
+                "INSERT INTO event_participants (event_id, user_id) VALUES (?, ?)", (event_id, user_id)
+            )
+            joined = True
+        count = conn.execute(
+            "SELECT COUNT(*) FROM event_participants WHERE event_id = ?", (event_id,)
+        ).fetchone()[0]
+        return "ok", joined, count
+
+
+def db_set_event_status(event_id: int, new_status: str, moderator: str) -> bool:
+    with closing(db()) as conn, conn:
+        cur = conn.execute(
+            "UPDATE events SET status = ?, moderator = ? WHERE id = ? AND status = 'pending'",
+            (new_status, moderator, event_id),
+        )
+        return cur.rowcount > 0
+
+
+def db_finish_event(event_id: int, admin_label: str):
+    """Завершает событие и начисляет награду всем записавшимся (один раз).
+    None — не найдено; ("processed",) — уже завершено/не опубликовано;
+    ("ok", [user_id...], баллы, название) — готово."""
+    with closing(db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ev = conn.execute(
+            "SELECT status, points, title FROM events WHERE id = ?", (event_id,)
+        ).fetchone()
+        if not ev:
+            return None
+        if ev[0] != "approved":
+            return ("processed",)
+        points = ev[1] or 0
+        uids = [r[0] for r in conn.execute(
+            "SELECT user_id FROM event_participants WHERE event_id = ?", (event_id,)
+        ).fetchall()]
+        if points:
+            for uid in uids:
+                conn.execute(
+                    """
+                    INSERT INTO users (user_id, points) VALUES (?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET points = COALESCE(points, 0) + ?
+                    """,
+                    (uid, points, points),
+                )
+                conn.execute(
+                    "INSERT INTO points_log (user_id, delta, reason, admin_label) VALUES (?, ?, ?, ?)",
+                    (uid, points, f"Событие #{event_id}", admin_label),
+                )
+        conn.execute("UPDATE events SET status = 'finished' WHERE id = ?", (event_id,))
+        return ("ok", uids, points, ev[2])
+
+
+def db_delete_event(event_id: int):
+    """Удаляет событие. Возвращает (событие, [id участников]) или None."""
+    ev = db_get_event(event_id)
+    if not ev:
+        return None
+    with closing(db()) as conn, conn:
+        uids = [r[0] for r in conn.execute(
+            "SELECT user_id FROM event_participants WHERE event_id = ?", (event_id,)
+        ).fetchall()]
+        conn.execute("DELETE FROM event_participants WHERE event_id = ?", (event_id,))
+        conn.execute("DELETE FROM event_messages WHERE event_id = ?", (event_id,))
+        conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
+    return ev, uids
+
+
+def db_event_participants(event_id: int, limit: int = 15):
+    with closing(db()) as conn:
+        return conn.execute(
+            """
+            SELECT p.user_id, u.username, u.first_name FROM event_participants p
+            LEFT JOIN users u ON u.user_id = p.user_id
+            WHERE p.event_id = ? ORDER BY p.joined_at LIMIT ?
+            """,
+            (event_id, limit),
+        ).fetchall()
+
+
+def db_admin_events(page: int):
+    with closing(db()) as conn:
+        total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        rows = conn.execute(
+            """
+            SELECT e.id, e.category, e.title, e.starts_at, e.status,
+                   (SELECT COUNT(*) FROM event_participants p WHERE p.event_id = e.id)
+            FROM events e
+            ORDER BY CASE e.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,
+                     e.starts_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            (EVENTS_PER_PAGE, page * EVENTS_PER_PAGE),
+        ).fetchall()
+    return total, rows
+
+
+def db_save_event_message(event_id: int, chat_id: int, message_id: int) -> None:
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO event_messages (event_id, chat_id, message_id) VALUES (?, ?, ?)",
+            (event_id, chat_id, message_id),
+        )
+
+
+def db_get_event_messages(event_id: int):
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT chat_id, message_id FROM event_messages WHERE event_id = ?", (event_id,)
+        ).fetchall()
+
+
+# ---------------------------------------------------------------- события: API
+class EventIn(BaseModel):
+    title: str = ""
+    category: str
+    starts_at: str
+    location: str
+    description: str = ""
+    max_participants: Optional[int] = None
+
+
+def identify(init_data: str):
+    """Кто делает запрос (по подписи Telegram). Возвращает (user_id, данные_пользователя)."""
+    if not init_data:
+        raise HTTPException(401, "Нужна авторизация через Telegram")
+    tg_user, reason = verify_init_data(init_data)
+    if not tg_user:
+        raise HTTPException(401, f"Неверные данные Telegram: {reason}")
+    return int(tg_user["id"]), tg_user
+
+
+def parse_starts_at(value: str) -> str:
+    try:
+        dt = datetime.strptime(value.strip().replace("T", " ")[:16], "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise HTTPException(400, "Неверная дата и время")
+    now = now_local()
+    if dt <= now:
+        raise HTTPException(400, "Дата и время должны быть в будущем")
+    if dt > now + timedelta(days=365):
+        raise HTTPException(400, "Событие можно создать не дальше чем на год вперёд")
+    return ts(dt)
+
+
+_bg_tasks: set = set()
+
+
+def spawn(coro) -> None:
+    """Фоновая задача (рассылки уведомлений), чтобы не задерживать ответ."""
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+
+
+async def notify_users(user_ids, text: str) -> None:
+    for uid in user_ids:
+        try:
+            await bot.send_message(chat_id=uid, text=text, parse_mode="HTML")
+        except Exception as e:
+            log.warning("Не удалось написать пользователю %s: %s", uid, e)
+        await asyncio.sleep(0.05)
+
+
+def event_admin_text(ev: dict, header: Optional[str] = None) -> str:
+    limit = f"до {ev['max_participants']}" if ev["max_participants"] else "без лимита"
+    head = header or f"📅 <b>Событие #{ev['id']}</b>"
+    official = " · 🏛 официальное" if ev["official"] else ""
+    return (
+        f"{head}{official}\n\n"
+        f"🏷 <b>{html.escape(ev['title'])}</b>\n"
+        f"📌 Категория: {html.escape(ev['category'])}\n"
+        f"🗓 Когда: {fmt_dt_ru(ev['starts_at'])}\n"
+        f"📍 Место: {html.escape(ev['location'])}\n"
+        f"👥 Участников: {limit}\n"
+        f"🏅 Награда: +{ev['points']} баллов\n"
+        f"👤 Автор: {html.escape(ev['creator_name'] or '—')} (ID: <code>{ev['creator_id']}</code>)\n"
+        f"📝 Описание: {html.escape(ev['description']) if ev['description'] else 'нет'}"
+    )
+
+
+async def notify_admins_new_event(ev: dict) -> None:
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Одобрить", callback_data=f"evt:approve:{ev['id']}"),
+        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"evt:reject:{ev['id']}"),
+    ]])
+    text = event_admin_text(ev, header=f"📥 <b>Новое событие #{ev['id']}</b> — ждёт проверки")
+    for admin_id, label in ADMINS.items():
+        try:
+            msg = await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML", reply_markup=kb)
+            await asyncio.to_thread(db_save_event_message, ev["id"], admin_id, msg.message_id)
+        except Exception:
+            log.exception("Не удалось отправить событие админу %s (%s)", label, admin_id)
+
+
+@app.get("/api/events")
+async def api_events(filter: str = "upcoming", x_init_data: str = Header("", alias="X-Init-Data")):
+    user_id, _ = identify(x_init_data)
+    mode = "mine" if filter == "mine" else "upcoming"
+    return await asyncio.to_thread(db_list_events, user_id, mode)
+
+
+@app.post("/api/events")
+async def api_create_event(body: EventIn, x_init_data: str = Header("", alias="X-Init-Data")):
+    user_id, tg_user = identify(x_init_data)
+    is_admin = user_id in ADMINS
+
+    category = body.category.strip()
+    if category not in EVENT_CATEGORIES:
+        raise HTTPException(400, "Выберите категорию из списка")
+    title = (body.title.strip() or category)[:60]
+    location = body.location.strip()[:100]
+    if not location:
+        raise HTTPException(400, "Укажите место или ориентир")
+    description = body.description.strip()[:500]
+    max_p = body.max_participants
+    if max_p is not None:
+        if max_p == 0:
+            max_p = None
+        elif not 1 <= max_p <= 1000:
+            raise HTTPException(400, "Лимит участников: от 1 до 1000")
+    starts_at = parse_starts_at(body.starts_at)
+
+    if not is_admin and await asyncio.to_thread(db_count_pending_events, user_id) >= MAX_PENDING_EVENTS:
+        raise HTTPException(429, f"У вас уже {MAX_PENDING_EVENTS} события на рассмотрении. Дождитесь решения админа.")
+
+    name = (tg_user.get("first_name") or tg_user.get("username") or "Эко Активист").strip()[:64]
+    status = "approved" if is_admin else "pending"   # события админов публикуются сразу, как «Официальное»
+    event_id = await asyncio.to_thread(
+        db_create_event, user_id, name, category, title, starts_at, location, description,
+        max_p, EVENT_CATEGORIES[category], is_admin, status,
+    )
+    if not is_admin:
+        ev = await asyncio.to_thread(db_get_event, event_id)
+        await notify_admins_new_event(ev)
+    return {"status": status, "event_id": event_id}
+
+
+@app.post("/api/events/{event_id}/toggle-join")
+async def api_toggle_join(event_id: int, x_init_data: str = Header("", alias="X-Init-Data")):
+    user_id, tg_user = identify(x_init_data)
+    username = f"@{tg_user['username']}" if tg_user.get("username") else (tg_user.get("first_name") or "Активист")
+    result, joined, count = await asyncio.to_thread(
+        db_toggle_join, event_id, user_id, username, (tg_user.get("first_name") or "")[:64]
+    )
+    if result == "not_found":
+        raise HTTPException(404, "Событие не найдено")
+    if result == "closed":
+        raise HTTPException(409, "Запись на это событие закрыта")
+    if result == "ended":
+        raise HTTPException(409, "Событие уже началось")
+    if result == "full":
+        raise HTTPException(409, "Все места заняты")
+    return {"joined": joined, "participants": count}
+
+
+# ---------------------------------------------------------------- события: модерация
+async def moderate_event(event_id: int, approve: bool, moderator: str):
+    """Одобрить/отклонить. Возвращает ('ok'|'processed'|'not_found', событие)."""
+    ev = await asyncio.to_thread(db_get_event, event_id)
+    if not ev:
+        return "not_found", None
+    ok = await asyncio.to_thread(
+        db_set_event_status, event_id, "approved" if approve else "rejected", moderator
+    )
+    if not ok:
+        return "processed", ev
+    ev = await asyncio.to_thread(db_get_event, event_id)
+
+    verdict = "✅ ОДОБРЕНО" if approve else "❌ ОТКЛОНЕНО"
+    text = event_admin_text(ev) + f"\n\n<b>{verdict} админом {html.escape(moderator)}.</b>"
+    for chat_id, message_id in await asyncio.to_thread(db_get_event_messages, event_id):
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id, message_id=message_id, text=text, parse_mode="HTML", reply_markup=None
+            )
+        except Exception as e:
+            log.warning("Не удалось обновить сообщение о событии у %s: %s", chat_id, e)
+
+    title = html.escape(ev["title"])
+    if approve:
+        msg = (f"🎉 Ваше событие «{title}» одобрено и опубликовано!\n"
+               f"🗓 {fmt_dt_ru(ev['starts_at'])} · 📍 {html.escape(ev['location'])}")
+    else:
+        msg = f"❌ Ваше событие «{title}» отклонено администратором."
+    spawn(notify_users([ev["creator_id"]], msg))
+    return "ok", ev
+
+
+@dp.callback_query(F.data.regexp(r"^evt:(approve|reject):\d+$"))
+async def handle_event_moderation(callback: types.CallbackQuery):
+    moderator = ADMINS.get(callback.from_user.id)
+    if moderator is None:
+        await callback.answer("⛔ Нет доступа", show_alert=True)
+        return
+    _, action, event_id = callback.data.split(":")
+    result, ev = await moderate_event(int(event_id), action == "approve", moderator)
+    if result == "not_found":
+        await callback.answer("Событие не найдено (возможно, удалено)", show_alert=True)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+    elif result == "processed":
+        await callback.answer(f"⚠️ Уже обработано ({STATUS_LABEL.get(ev['status'], ev['status'])})", show_alert=True)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+    else:
+        await callback.answer("✅ Опубликовано" if action == "approve" else "❌ Отклонено")
+
+
+# ---------------------------------------------------------------- события: админ-панель
+def events_list_kb(total: int, rows, page: int) -> InlineKeyboardMarkup:
+    kb = []
+    for eid, category, title, starts_at, status, cnt in rows:
+        day = f"{starts_at[8:10]}.{starts_at[5:7]}"
+        kb.append([_btn(f"{STATUS_ICON.get(status, '•')} {title[:18]} · {day} · 👥{cnt}", f"adm:ev:{eid}")])
+    pages = max(1, -(-total // EVENTS_PER_PAGE))
+    nav = []
+    if page > 0:
+        nav.append(_btn("◀", f"adm:evs:{page - 1}"))
+    nav.append(_btn(f"{page + 1}/{pages}", "adm:noop"))
+    if page + 1 < pages:
+        nav.append(_btn("▶", f"adm:evs:{page + 1}"))
+    kb.append(nav)
+    kb.append([_btn("⬅ В меню", "adm:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def event_card_text(ev: dict, participants) -> str:
+    head = f"📅 <b>Событие #{ev['id']}</b> · {STATUS_LABEL.get(ev['status'], ev['status'])}"
+    text = event_admin_text(ev, header=head)
+    if not participants:
+        return text + "\n\n👥 Записавшихся пока нет."
+    names = ", ".join(_name(u, f, i) for i, u, f in participants)
+    more = ev["participants"] - len(participants)
+    return text + f"\n\n👥 Записались ({ev['participants']}): {names}" + (f" и ещё {more}" if more > 0 else "")
+
+
+def event_card_kb(ev: dict) -> InlineKeyboardMarkup:
+    eid = ev["id"]
+    rows = []
+    if ev["status"] == "pending":
+        rows.append([_btn("✅ Одобрить", f"adm:evok:{eid}"), _btn("❌ Отклонить", f"adm:evno:{eid}")])
+    if ev["status"] == "approved":
+        rows.append([_btn(f"🏁 Завершить и начислить +{ev['points']}", f"adm:evfin:{eid}")])
+    rows.append([_btn("🗑 Удалить", f"adm:evdel:{eid}")])
+    rows.append([_btn("⬅ К списку", "adm:evs:0"), _btn("🏠 Меню", "adm:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def show_event_card(callback: types.CallbackQuery, event_id: int) -> None:
+    ev = await asyncio.to_thread(db_get_event, event_id)
+    if not ev:
+        await callback.answer("Событие не найдено", show_alert=True)
+        return
+    participants = await asyncio.to_thread(db_event_participants, event_id, 15)
+    await _show(callback, event_card_text(ev, participants), event_card_kb(ev))
+
 
 
 if __name__ == "__main__":
