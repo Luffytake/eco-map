@@ -110,7 +110,10 @@ def init_db() -> None:
             """
         )
         # поля для списка пользователей (старые базы дополняем)
-        for col in ("first_name TEXT", "started_at TEXT", "hidden INTEGER DEFAULT 0"):
+        for col in ("first_name TEXT", "started_at TEXT", "hidden INTEGER DEFAULT 0",
+                    "lang TEXT", "hidden_self INTEGER DEFAULT 0",
+                    "notify_reports INTEGER DEFAULT 1", "notify_events INTEGER DEFAULT 1",
+                    "notify_reminders INTEGER DEFAULT 1"):
             try:
                 conn.execute(f"ALTER TABLE users ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -176,6 +179,38 @@ def init_db() -> None:
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_events_status ON events(status, starts_at)")
+        # обращения к администратору и ответы на них
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS support_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                text TEXT,
+                created_at TEXT DEFAULT (datetime('now'))
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS support_admin_msgs (
+                chat_id INTEGER,
+                message_id INTEGER,
+                user_id INTEGER,
+                PRIMARY KEY (chat_id, message_id)
+            )
+            """
+        )
+        # какие напоминания о событиях уже отправлены
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS event_reminders (
+                event_id INTEGER,
+                user_id INTEGER,
+                kind TEXT,
+                PRIMARY KEY (event_id, user_id, kind)
+            )
+            """
+        )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_user ON reports(user_id, status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_points ON users(points DESC)")
 
@@ -311,7 +346,7 @@ def db_user_card(user_id: int):
             """
             SELECT user_id, username, first_name, points,
                    strftime('%d.%m.%Y %H:%M', started_at, '+5 hours'),
-                   COALESCE(hidden, 0)
+                   COALESCE(hidden, 0), COALESCE(hidden_self, 0)
             FROM users WHERE user_id = ?
             """,
             (user_id,),
@@ -327,7 +362,7 @@ def db_user_card(user_id: int):
     return {
         "user_id": u[0], "username": u[1], "first_name": u[2], "points": u[3],
         "started": u[4], "approved": approved, "pending": pending,
-        "hidden": bool(u[5]),
+        "hidden": bool(u[5]), "hidden_self": bool(u[6]),
     }
 
 
@@ -391,6 +426,88 @@ def db_set_first_name(user_id: int, first_name: str) -> None:
         )
 
 
+def db_get_lang(user_id: int):
+    with closing(db()) as conn:
+        row = conn.execute("SELECT lang FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    return row[0] if row and row[0] in LANGS else None
+
+
+def db_set_lang(user_id: int, lang: str, only_if_null: bool = False) -> None:
+    with closing(db()) as conn, conn:
+        conn.execute("INSERT OR IGNORE INTO users (user_id, points) VALUES (?, 0)", (user_id,))
+        if only_if_null:
+            conn.execute("UPDATE users SET lang = ? WHERE user_id = ? AND lang IS NULL", (lang, user_id))
+        else:
+            conn.execute("UPDATE users SET lang = ? WHERE user_id = ?", (lang, user_id))
+
+
+def db_prefs(user_id: int) -> dict:
+    """Язык и включённые уведомления (по умолчанию всё включено)."""
+    with closing(db()) as conn:
+        r = conn.execute(
+            """
+            SELECT lang, COALESCE(notify_reports, 1), COALESCE(notify_events, 1),
+                   COALESCE(notify_reminders, 1), COALESCE(hidden_self, 0)
+            FROM users WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+    if not r:
+        return {"lang": None, "notify_reports": True, "notify_events": True,
+                "notify_reminders": True, "hide_in_top": False}
+    return {
+        "lang": r[0] if r[0] in LANGS else None,
+        "notify_reports": bool(r[1]), "notify_events": bool(r[2]),
+        "notify_reminders": bool(r[3]), "hide_in_top": bool(r[4]),
+    }
+
+
+def db_update_prefs(user_id: int, username: str, first_name: str, changes: dict) -> dict:
+    cols = {"lang": "lang", "notify_reports": "notify_reports", "notify_events": "notify_events",
+            "notify_reminders": "notify_reminders", "hide_in_top": "hidden_self"}
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO users (user_id, username, points, first_name) VALUES (?, ?, 0, ?)",
+            (user_id, username, first_name),
+        )
+        for key, value in changes.items():
+            col = cols[key]
+            if key != "lang":
+                value = 1 if value else 0
+            conn.execute(f"UPDATE users SET {col} = ? WHERE user_id = ?", (value, user_id))
+    return db_prefs(user_id)
+
+
+def db_support_count_last_hour(user_id: int) -> int:
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM support_messages WHERE user_id = ? AND created_at >= datetime('now', '-1 hour')",
+            (user_id,),
+        ).fetchone()[0]
+
+
+def db_support_add(user_id: int, text: str) -> None:
+    with closing(db()) as conn, conn:
+        conn.execute("INSERT INTO support_messages (user_id, text) VALUES (?, ?)", (user_id, text))
+
+
+def db_support_link(chat_id: int, message_id: int, user_id: int) -> None:
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO support_admin_msgs (chat_id, message_id, user_id) VALUES (?, ?, ?)",
+            (chat_id, message_id, user_id),
+        )
+
+
+def db_support_target(chat_id: int, message_id: int):
+    with closing(db()) as conn:
+        row = conn.execute(
+            "SELECT user_id FROM support_admin_msgs WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        ).fetchone()
+    return row[0] if row else None
+
+
 def db_get_user(user_id: int):
     with closing(db()) as conn:
         row = conn.execute("SELECT points FROM users WHERE user_id = ?", (user_id,)).fetchone()
@@ -404,7 +521,8 @@ def db_get_user(user_id: int):
 def db_leaderboard():
     with closing(db()) as conn:
         return conn.execute(
-            "SELECT user_id, first_name, points, COALESCE(hidden, 0) FROM users "
+            "SELECT user_id, first_name, points, "
+            "MAX(COALESCE(hidden, 0), COALESCE(hidden_self, 0)) FROM users "
             "ORDER BY points DESC LIMIT 10"
         ).fetchall()
 
@@ -434,15 +552,150 @@ def verify_init_data(init_data: str):
         return None, f"ошибка разбора ({type(e).__name__}: {e}; длина init_data={len(init_data)})"
 
 
+# ---------------------------------------------------------------- языки (интерфейс пользователя)
+LANGS = ("ru", "tg", "en")
+
+TXT = {
+    "welcome": {
+        "ru": ("👋 <b>Привет, {name}! Добро пожаловать в Eco Khujand!</b> 🌿\n\n"
+               "Мы создаём чистое будущее Худжанда вместе! Вот что ты можешь делать с помощью этого бота:\n\n"
+               "🗺️ <b>Карта эко-точек:</b> находи близлежащие контейнеры и урны.\n"
+               "📸 <b>Эко-отчёты:</b> убирай территорию или сдавай пластик/стекло, отправляй фото и получай баллы!\n"
+               "📅 <b>События:</b> записывайся на уборки и акции или создавай свои.\n"
+               "🏆 <b>Ранги и достижения:</b> зарабатывай очки и расти от <i>Новичка</i> до <i>Эко-Лидера</i>!\n\n"
+               "Открывай мини-приложение через меню, чтобы начать! 👇\n"
+               "🌐 Сменить язык: /language"),
+        "tg": ("👋 <b>Салом, {name}! Хуш омадед ба Eco Khujand!</b> 🌿\n\n"
+               "Мо ояндаи тозаи Хуҷандро якҷоя месозем! Бо ёрии ин бот шумо метавонед:\n\n"
+               "🗺️ <b>Харитаи нуқтаҳои эко:</b> контейнерҳо ва урнаҳои наздикро пайдо кунед.\n"
+               "📸 <b>Ҳисоботҳои эко:</b> ҳудудро тоза кунед ё пластик/шишаро супоред, акс фиристед ва хол гиред!\n"
+               "📅 <b>Чорабиниҳо:</b> ба тозакунӣ ва акцияҳо сабт шавед ё чорабинии худро созед.\n"
+               "🏆 <b>Рангҳо ва дастовардҳо:</b> хол ҷамъ кунед ва аз <i>Навомӯз</i> то <i>Эко-Пешво</i> боло равед!\n\n"
+               "Барои оғоз, мини-барномаро тавассути меню кушоед! 👇\n"
+               "🌐 Иваз кардани забон: /language"),
+        "en": ("👋 <b>Hi, {name}! Welcome to Eco Khujand!</b> 🌿\n\n"
+               "Together we are building a cleaner future for Khujand! Here is what you can do with this bot:\n\n"
+               "🗺️ <b>Eco map:</b> find nearby bins and containers.\n"
+               "📸 <b>Eco reports:</b> clean up an area or hand in plastic/glass, send a photo and earn points!\n"
+               "📅 <b>Events:</b> join cleanups and campaigns or create your own.\n"
+               "🏆 <b>Ranks and achievements:</b> earn points and grow from <i>Newcomer</i> to <i>Eco Leader</i>!\n\n"
+               "Open the mini app from the menu to get started! 👇\n"
+               "🌐 Change language: /language"),
+    },
+    "btn_open": {"ru": "🌿 Открыть Eco Khujand", "tg": "🌿 Eco Khujand-ро кушодан", "en": "🌿 Open Eco Khujand"},
+    "lang_prompt": {
+        "ru": "🌐 Выберите язык:", "tg": "🌐 Забонро интихоб кунед:", "en": "🌐 Choose your language:",
+    },
+    "lang_set": {
+        "ru": "✅ Язык: русский", "tg": "✅ Забон: тоҷикӣ", "en": "✅ Language: English",
+    },
+    "report_ok": {
+        "ru": "🎉 <b>Ваш эко-отчёт #{id} одобрен!</b>\nВам зачислено <b>+{points} баллов</b>. Посмотреть свой статус можно в Профиле! 🏆",
+        "tg": "🎉 <b>Ҳисоботи эко-и шумо #{id} қабул шуд!</b>\nБа шумо <b>+{points} хол</b> ҳисоб карда шуд. Вазъиятро дар Профил дидан мумкин аст! 🏆",
+        "en": "🎉 <b>Your eco report #{id} was approved!</b>\nYou received <b>+{points} points</b>. Check your status in Profile! 🏆",
+    },
+    "report_no": {
+        "ru": "❌ <b>Ваш эко-отчёт #{id} был отклонён модератором.</b>\nПопробуйте отправить более чёткое фото.",
+        "tg": "❌ <b>Ҳисоботи эко-и шумо #{id} аз ҷониби модератор рад карда шуд.</b>\nКӯшиш кунед, акси возеҳтар фиристед.",
+        "en": "❌ <b>Your eco report #{id} was rejected by a moderator.</b>\nPlease try sending a clearer photo.",
+    },
+    "pts_add": {
+        "ru": "🏆 Администратор начислил вам <b>+{n}</b> баллов.{reason}\nВсего: <b>{total}</b>",
+        "tg": "🏆 Администратор ба шумо <b>+{n}</b> хол илова кард.{reason}\nҶамъ: <b>{total}</b>",
+        "en": "🏆 An administrator added <b>+{n}</b> points to your account.{reason}\nTotal: <b>{total}</b>",
+    },
+    "pts_sub": {
+        "ru": "⚠️ Администратор списал у вас <b>{n}</b> баллов.{reason}\nВсего: <b>{total}</b>",
+        "tg": "⚠️ Администратор аз шумо <b>{n}</b> хол кам кард.{reason}\nҶамъ: <b>{total}</b>",
+        "en": "⚠️ An administrator deducted <b>{n}</b> points from your account.{reason}\nTotal: <b>{total}</b>",
+    },
+    "reason": {"ru": "Причина", "tg": "Сабаб", "en": "Reason"},
+    "ev_ok": {
+        "ru": "🎉 Ваше событие «{title}» одобрено и опубликовано!\n🗓 {when} · 📍 {where}",
+        "tg": "🎉 Чорабинии шумо «{title}» қабул ва нашр шуд!\n🗓 {when} · 📍 {where}",
+        "en": "🎉 Your event “{title}” was approved and published!\n🗓 {when} · 📍 {where}",
+    },
+    "ev_no": {
+        "ru": "❌ Ваше событие «{title}» отклонено администратором.",
+        "tg": "❌ Чорабинии шумо «{title}» аз ҷониби администратор рад карда шуд.",
+        "en": "❌ Your event “{title}” was rejected by an administrator.",
+    },
+    "ev_cancel": {
+        "ru": "❌ Событие «{title}» отменено администратором.",
+        "tg": "❌ Чорабинии «{title}» аз ҷониби администратор бекор карда шуд.",
+        "en": "❌ The event “{title}” was cancelled by an administrator.",
+    },
+    "ev_done": {
+        "ru": "🏁 Событие «{title}» завершено. Вам начислено <b>+{points}</b> баллов! 🏆",
+        "tg": "🏁 Чорабинии «{title}» анҷом ёфт. Ба шумо <b>+{points}</b> хол ҳисоб карда шуд! 🏆",
+        "en": "🏁 The event “{title}” is finished. You received <b>+{points}</b> points! 🏆",
+    },
+    "rem_day": {
+        "ru": "⏰ Завтра: «{title}»\n🗓 {when} · 📍 {where}",
+        "tg": "⏰ Фардо: «{title}»\n🗓 {when} · 📍 {where}",
+        "en": "⏰ Tomorrow: “{title}”\n🗓 {when} · 📍 {where}",
+    },
+    "rem_hour": {
+        "ru": "⏰ Через час: «{title}»\n🗓 {when} · 📍 {where}",
+        "tg": "⏰ Баъд аз як соат: «{title}»\n🗓 {when} · 📍 {where}",
+        "en": "⏰ In one hour: “{title}”\n🗓 {when} · 📍 {where}",
+    },
+    "support_reply": {
+        "ru": "💬 <b>Ответ администратора:</b>\n{text}\n\n<i>Чтобы написать снова: приложение → Профиль → ⚙️ → «Связаться с администратором».</i>",
+        "tg": "💬 <b>Ҷавоби администратор:</b>\n{text}\n\n<i>Барои навиштани дубора: барнома → Профил → ⚙️ → «Бо администратор тамос гирифтан».</i>",
+        "en": "💬 <b>Administrator's reply:</b>\n{text}\n\n<i>To write again: app → Profile → ⚙️ → “Contact administrator”.</i>",
+    },
+    "anon": {"ru": "Эко Активист", "tg": "Фаъоли эко", "en": "Eco Activist"},
+    # ошибки API
+    "e_auth": {"ru": "Нужна авторизация через Telegram", "tg": "Тавассути Telegram ворид шавед", "en": "Telegram sign-in required"},
+    "e_photo_type": {"ru": "Разрешены только JPG, PNG, WEBP", "tg": "Танҳо JPG, PNG, WEBP иҷозат аст", "en": "Only JPG, PNG, WEBP are allowed"},
+    "e_photo_size": {"ru": "Фото больше 10 МБ", "tg": "Акс аз 10 МБ зиёд аст", "en": "Photo is larger than 10 MB"},
+    "e_date": {"ru": "Неверная дата и время", "tg": "Сана ва вақт нодуруст аст", "en": "Invalid date and time"},
+    "e_future": {"ru": "Дата и время должны быть в будущем", "tg": "Сана ва вақт бояд дар оянда бошад", "en": "Date and time must be in the future"},
+    "e_year": {"ru": "Событие можно создать не дальше чем на год вперёд", "tg": "Чорабиниро на дертар аз як сол пеш сохтан мумкин аст", "en": "An event can be created at most one year ahead"},
+    "e_category": {"ru": "Выберите категорию из списка", "tg": "Категорияро аз рӯйхат интихоб кунед", "en": "Choose a category from the list"},
+    "e_location": {"ru": "Укажите место или ориентир", "tg": "Ҷой ё нишонаро нишон диҳед", "en": "Enter a place or landmark"},
+    "e_limit": {"ru": "Лимит участников: от 1 до 1000", "tg": "Ҳадди иштирокчиён: аз 1 то 1000", "en": "Participant limit: 1 to 1000"},
+    "e_pending": {
+        "ru": "У вас уже {n} события на рассмотрении. Дождитесь решения админа.",
+        "tg": "Шумо аллакай {n} чорабинӣ дар баррасӣ доред. Қарори админро интизор шавед.",
+        "en": "You already have {n} events awaiting review. Please wait for an admin decision.",
+    },
+    "e_notfound": {"ru": "Событие не найдено", "tg": "Чорабинӣ ёфт нашуд", "en": "Event not found"},
+    "e_closed": {"ru": "Запись на это событие закрыта", "tg": "Сабт ба ин чорабинӣ баста шудааст", "en": "Sign-up for this event is closed"},
+    "e_started": {"ru": "Событие уже началось", "tg": "Чорабинӣ аллакай оғоз шудааст", "en": "The event has already started"},
+    "e_full": {"ru": "Все места заняты", "tg": "Ҳамаи ҷойҳо банд аст", "en": "No spots left"},
+    "e_support_empty": {"ru": "Введите сообщение", "tg": "Паёмро нависед", "en": "Enter a message"},
+    "e_support_rate": {"ru": "Слишком много сообщений. Попробуйте позже.", "tg": "Паёмҳо аз ҳад зиёд аст. Баъдтар кӯшиш кунед.", "en": "Too many messages. Please try later."},
+}
+
+
+def norm_lang(code):
+    c = (code or "").strip().lower()[:2]
+    return c if c in LANGS else None
+
+
+def tr(lang, key, **kw):
+    d = TXT[key]
+    text = d.get(lang) or d["ru"]
+    return text.format(**kw) if kw else text
+
+
+def req_lang(x_lang) -> str:
+    return norm_lang(x_lang) or "ru"
+
+
 # ---------------------------------------------------------------- FastAPI
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
     polling_task = asyncio.create_task(start_telegram_bot())
     names_task = asyncio.create_task(backfill_names())
+    reminders_task = asyncio.create_task(reminders_loop())
     yield
     polling_task.cancel()
     names_task.cancel()
+    reminders_task.cancel()
     await bot.session.close()
 
 
@@ -520,18 +773,18 @@ async def cmd_start(message: types.Message, state: FSMContext):
         )
     except Exception:
         log.exception("Не удалось сохранить пользователя при /start")
+    # язык: сохранённый, иначе по настройкам Telegram (tg / en / иначе русский)
+    lang = await asyncio.to_thread(db_get_lang, fu.id)
+    if lang is None:
+        guess = norm_lang(fu.language_code)
+        if guess:
+            await asyncio.to_thread(db_set_lang, fu.id, guess, True)
+        lang = guess or "ru"
     name = html.escape(message.from_user.first_name or "друг")
-    text = (
-        f"👋 <b>Привет, {name}! Добро пожаловать в Eco Khujand!</b> 🌿\n\n"
-        "Мы создаём чистое будущее Худжанда вместе! Вот что ты можешь делать с помощью этого бота:\n\n"
-        "🗺️ <b>Карта эко-точек:</b> находи близлежащие контейнеры и урны.\n"
-        "📸 <b>Эко-отчёты:</b> убирай территорию или сдавай пластик/стекло, отправляй фото и получай баллы!\n"
-        "🏆 <b>Ранги и достижения:</b> зарабатывай очки и расти от <i>Новичка</i> до <i>Эко-Героя</i>!\n\n"
-        "Открывай мини-приложение через меню, чтобы начать! 👇"
-    )
+    text = tr(lang, "welcome", name=name)
     rows = []
     if WEBAPP_URL.startswith("https://"):
-        rows.append([InlineKeyboardButton(text="🌿 Открыть Eco Khujand", web_app=WebAppInfo(url=WEBAPP_URL))])
+        rows.append([InlineKeyboardButton(text=tr(lang, "btn_open"), web_app=WebAppInfo(url=WEBAPP_URL))])
     if fu.id in ADMINS:
         rows.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="adm:menu")])
     markup = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
@@ -542,6 +795,27 @@ async def cmd_start(message: types.Message, state: FSMContext):
     except Exception:
         log.exception("Не удалось отправить /start с кнопкой")
         await message.answer(text, parse_mode="HTML")
+
+
+@dp.message(Command("language"))
+async def cmd_language(message: types.Message):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Русский", callback_data="lang:ru"),
+        InlineKeyboardButton(text="Тоҷикӣ", callback_data="lang:tg"),
+        InlineKeyboardButton(text="English", callback_data="lang:en"),
+    ]])
+    await message.answer("🌐 Выберите язык / Забонро интихоб кунед / Choose your language:", reply_markup=kb)
+
+
+@dp.callback_query(F.data.regexp(r"^lang:(ru|tg|en)$"))
+async def handle_lang(callback: types.CallbackQuery):
+    lang = callback.data.split(":")[1]
+    await asyncio.to_thread(db_set_lang, callback.from_user.id, lang)
+    try:
+        await callback.message.edit_text(tr(lang, "lang_set"))
+    except Exception:
+        pass
+    await callback.answer(tr(lang, "lang_set"))
 
 
 # ---------------------------------------------------------------- API
@@ -556,7 +830,9 @@ async def api_receive_report(
     longitude: Optional[float] = Form(None),
     init_data: str = Form(""),
     photo: UploadFile = File(...),
+    x_lang: str = Header("", alias="X-Lang"),
 ):
+    lang = req_lang(x_lang)
     # --- кто отправитель
     tg_first_name = None
     if init_data:
@@ -568,7 +844,7 @@ async def api_receive_report(
         tg_first_name = (tg_user.get("first_name") or "").strip()[:64] or None
         username = tg_user.get("username") or tg_user.get("first_name") or username
     elif REQUIRE_INIT_DATA or user_id is None:
-        raise HTTPException(401, "Нужна авторизация через Telegram")
+        raise HTTPException(401, tr(lang, "e_auth"))
 
     # --- валидация
     action_type = action_type.strip()[:64]
@@ -588,10 +864,10 @@ async def api_receive_report(
     # --- фото
     ext = ALLOWED_IMAGE_TYPES.get(photo.content_type)
     if not ext:
-        raise HTTPException(400, "Разрешены только JPG, PNG, WEBP")
+        raise HTTPException(400, tr(lang, "e_photo_type"))
     content = await photo.read()
     if len(content) > MAX_PHOTO_SIZE:
-        raise HTTPException(413, "Фото больше 10 МБ")
+        raise HTTPException(413, tr(lang, "e_photo_size"))
 
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     file_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}{ext}")
@@ -647,14 +923,15 @@ async def api_get_user(user_id: int):
 
 
 @app.get("/api/leaderboard")
-async def api_get_leaderboard():
+async def api_get_leaderboard(lang: str = "ru"):
+    lang = req_lang(lang)
     rows = await asyncio.to_thread(db_leaderboard)
     result = []
     for rank, (user_id, first_name, points, hidden) in enumerate(rows, start=1):
         # в топе — имя из Telegram; скрытым и тем, у кого имени нет, — безликий ник
         name = (first_name or "").strip()[:24]
         if hidden or not name:
-            name = f"Эко Активист #{str(user_id)[-4:]}"
+            name = f"{tr(lang, 'anon')} #{str(user_id)[-4:]}"
         result.append({"rank": rank, "username": name, "points": points})
     return result
 
@@ -692,17 +969,11 @@ async def handle_report_moderation(callback: types.CallbackQuery):
 
     if approve:
         note = f"\n\n<b>✅ ОДОБРЕНО админом {moderator}! Зачислено +{points} баллов.</b>"
-        user_text = (
-            f"🎉 <b>Ваш эко-отчёт #{report_id} одобрен!</b>\n"
-            f"Вам зачислено <b>+{points} баллов</b>. Посмотреть свой статус можно в Профиле! 🏆"
-        )
+        user_key, user_fmt = "report_ok", {"id": report_id, "points": points}
         await callback.answer("✅ Отчёт одобрен, баллы зачислены!")
     else:
         note = f"\n\n<b>❌ ОТКЛОНЕНО админом {moderator}.</b>"
-        user_text = (
-            f"❌ <b>Ваш эко-отчёт #{report_id} был отклонён модератором.</b>\n"
-            "Попробуйте отправить более чёткое фото."
-        )
+        user_key, user_fmt = "report_no", {"id": report_id}
         await callback.answer("❌ Отчёт отклонён.")
 
     # html_text сохраняет форматирование исходной подписи; подпись у обоих админов одинакова
@@ -721,10 +992,7 @@ async def handle_report_moderation(callback: types.CallbackQuery):
         except Exception:
             log.exception("Не удалось обновить сообщение у админа %s", chat_id)
 
-    try:
-        await bot.send_message(chat_id=user_id, text=user_text, parse_mode="HTML")
-    except Exception as e:
-        log.warning("Не удалось написать пользователю %s: %s", user_id, e)
+    await notify_users([user_id], "reports", user_key, **user_fmt)
 
 
 # ---------------------------------------------------------------- админ-панель
@@ -785,6 +1053,8 @@ def user_card_text(c: dict) -> str:
     title = html.escape(c["first_name"] or c["username"] or f"ID {c['user_id']}")
     uname = f" ({html.escape(c['username'])})" if c["username"] and c["username"] != c["first_name"] else ""
     hidden = "\n🙈 <b>Скрыт из топа</b> (показывается как «Эко Активист»)" if c.get("hidden") else ""
+    if c.get("hidden_self") and not c.get("hidden"):
+        hidden = "\n🙈 Скрылся из топа сам (в настройках)"
     return (
         f"👤 <b>{title}</b>{uname}\n"
         f"🆔 <code>{c['user_id']}</code>\n"
@@ -951,10 +1221,7 @@ async def handle_admin_panel(callback: types.CallbackQuery, state: FSMContext):
             return
         _, uids, points, title = res
         if uids and points:
-            spawn(notify_users(
-                uids,
-                f"🏁 Событие «{html.escape(title)}» завершено. Вам начислено <b>+{points}</b> баллов! 🏆",
-            ))
+            spawn(notify_users(uids, "events", "ev_done", title=html.escape(title), points=points))
         await show_event_card(callback, int(arg))
         await callback.answer(f"🏁 Готово: +{points} × {len(uids)}")
         return
@@ -979,7 +1246,7 @@ async def handle_admin_panel(callback: types.CallbackQuery, state: FSMContext):
         else:
             ev, uids = res
             if ev["status"] == "approved" and uids:
-                spawn(notify_users(uids, f"❌ Событие «{html.escape(ev['title'])}» отменено администратором."))
+                spawn(notify_users(uids, "events", "ev_cancel", title=html.escape(ev["title"])))
             await callback.answer("🗑 Удалено")
         total, rows = await asyncio.to_thread(db_admin_events, 0)
         await _show(callback, f"📅 <b>События</b> (всего: {total})", events_list_kb(total, rows, 0))
@@ -1055,15 +1322,11 @@ async def admin_amount(message: types.Message, state: FSMContext):
     who = _name(card["username"], card["first_name"], user_id)
     reason_txt = f"\nПричина: {html.escape(reason)}" if reason else ""
 
-    # уведомление пользователю
-    try:
-        if applied > 0:
-            text = f"🏆 Администратор начислил вам <b>+{applied}</b> баллов.{reason_txt}\nВсего: <b>{new_points}</b>"
-        else:
-            text = f"⚠️ Администратор списал у вас <b>{abs(applied)}</b> баллов.{reason_txt}\nВсего: <b>{new_points}</b>"
-        await bot.send_message(chat_id=user_id, text=text, parse_mode="HTML")
-    except Exception as e:
-        log.warning("Не удалось написать пользователю %s: %s", user_id, e)
+    # уведомление пользователю (на его языке, если включены уведомления об отчётах и баллах)
+    await notify_users(
+        [user_id], "reports", "pts_add" if applied > 0 else "pts_sub",
+        n=abs(applied), total=new_points, reason_raw=html.escape(reason) if reason else "",
+    )
 
     # уведомление второму админу
     for other_id in ADMINS:
@@ -1366,26 +1629,26 @@ class EventIn(BaseModel):
     max_participants: Optional[int] = None
 
 
-def identify(init_data: str):
+def identify(init_data: str, lang: str = "ru"):
     """Кто делает запрос (по подписи Telegram). Возвращает (user_id, данные_пользователя)."""
     if not init_data:
-        raise HTTPException(401, "Нужна авторизация через Telegram")
+        raise HTTPException(401, tr(lang, "e_auth"))
     tg_user, reason = verify_init_data(init_data)
     if not tg_user:
         raise HTTPException(401, f"Неверные данные Telegram: {reason}")
     return int(tg_user["id"]), tg_user
 
 
-def parse_starts_at(value: str) -> str:
+def parse_starts_at(value: str, lang: str = "ru") -> str:
     try:
         dt = datetime.strptime(value.strip().replace("T", " ")[:16], "%Y-%m-%d %H:%M")
     except ValueError:
-        raise HTTPException(400, "Неверная дата и время")
+        raise HTTPException(400, tr(lang, "e_date"))
     now = now_local()
     if dt <= now:
-        raise HTTPException(400, "Дата и время должны быть в будущем")
+        raise HTTPException(400, tr(lang, "e_future"))
     if dt > now + timedelta(days=365):
-        raise HTTPException(400, "Событие можно создать не дальше чем на год вперёд")
+        raise HTTPException(400, tr(lang, "e_year"))
     return ts(dt)
 
 
@@ -1399,10 +1662,20 @@ def spawn(coro) -> None:
     task.add_done_callback(_bg_tasks.discard)
 
 
-async def notify_users(user_ids, text: str) -> None:
+async def notify_users(user_ids, kind: str, key: str, **fmt) -> None:
+    """Сообщение пользователям на их языке. kind — тип уведомления (reports / events / reminders);
+    у кого он выключен в настройках, тому не пишем."""
     for uid in user_ids:
         try:
-            await bot.send_message(chat_id=uid, text=text, parse_mode="HTML")
+            prefs = await asyncio.to_thread(db_prefs, uid)
+            if kind and not prefs.get(f"notify_{kind}", True):
+                continue
+            lang = prefs["lang"] or "ru"
+            kw = dict(fmt)
+            if "reason_raw" in kw:                      # причина — отдельным подписанным куском
+                raw = kw.pop("reason_raw")
+                kw["reason"] = f"\n{tr(lang, 'reason')}: {raw}" if raw else ""
+            await bot.send_message(chat_id=uid, text=tr(lang, key, **kw), parse_mode="HTML")
         except Exception as e:
             log.warning("Не удалось написать пользователю %s: %s", uid, e)
         await asyncio.sleep(0.05)
@@ -1440,35 +1713,38 @@ async def notify_admins_new_event(ev: dict) -> None:
 
 
 @app.get("/api/events")
-async def api_events(filter: str = "upcoming", x_init_data: str = Header("", alias="X-Init-Data")):
-    user_id, _ = identify(x_init_data)
+async def api_events(filter: str = "upcoming", x_init_data: str = Header("", alias="X-Init-Data"),
+                     x_lang: str = Header("", alias="X-Lang")):
+    user_id, _ = identify(x_init_data, req_lang(x_lang))
     mode = "mine" if filter == "mine" else "upcoming"
     return await asyncio.to_thread(db_list_events, user_id, mode)
 
 
 @app.post("/api/events")
-async def api_create_event(body: EventIn, x_init_data: str = Header("", alias="X-Init-Data")):
-    user_id, tg_user = identify(x_init_data)
+async def api_create_event(body: EventIn, x_init_data: str = Header("", alias="X-Init-Data"),
+                           x_lang: str = Header("", alias="X-Lang")):
+    lang = req_lang(x_lang)
+    user_id, tg_user = identify(x_init_data, lang)
     is_admin = user_id in ADMINS
 
     category = body.category.strip()
     if category not in EVENT_CATEGORIES:
-        raise HTTPException(400, "Выберите категорию из списка")
+        raise HTTPException(400, tr(lang, "e_category"))
     title = (body.title.strip() or category)[:60]
     location = body.location.strip()[:100]
     if not location:
-        raise HTTPException(400, "Укажите место или ориентир")
+        raise HTTPException(400, tr(lang, "e_location"))
     description = body.description.strip()[:500]
     max_p = body.max_participants
     if max_p is not None:
         if max_p == 0:
             max_p = None
         elif not 1 <= max_p <= 1000:
-            raise HTTPException(400, "Лимит участников: от 1 до 1000")
-    starts_at = parse_starts_at(body.starts_at)
+            raise HTTPException(400, tr(lang, "e_limit"))
+    starts_at = parse_starts_at(body.starts_at, lang)
 
     if not is_admin and await asyncio.to_thread(db_count_pending_events, user_id) >= MAX_PENDING_EVENTS:
-        raise HTTPException(429, f"У вас уже {MAX_PENDING_EVENTS} события на рассмотрении. Дождитесь решения админа.")
+        raise HTTPException(429, tr(lang, "e_pending", n=MAX_PENDING_EVENTS))
 
     name = (tg_user.get("first_name") or tg_user.get("username") or "Эко Активист").strip()[:64]
     status = "approved" if is_admin else "pending"   # события админов публикуются сразу, как «Официальное»
@@ -1483,20 +1759,22 @@ async def api_create_event(body: EventIn, x_init_data: str = Header("", alias="X
 
 
 @app.post("/api/events/{event_id}/toggle-join")
-async def api_toggle_join(event_id: int, x_init_data: str = Header("", alias="X-Init-Data")):
-    user_id, tg_user = identify(x_init_data)
+async def api_toggle_join(event_id: int, x_init_data: str = Header("", alias="X-Init-Data"),
+                          x_lang: str = Header("", alias="X-Lang")):
+    lang = req_lang(x_lang)
+    user_id, tg_user = identify(x_init_data, lang)
     username = f"@{tg_user['username']}" if tg_user.get("username") else (tg_user.get("first_name") or "Активист")
     result, joined, count = await asyncio.to_thread(
         db_toggle_join, event_id, user_id, username, (tg_user.get("first_name") or "")[:64]
     )
     if result == "not_found":
-        raise HTTPException(404, "Событие не найдено")
+        raise HTTPException(404, tr(lang, "e_notfound"))
     if result == "closed":
-        raise HTTPException(409, "Запись на это событие закрыта")
+        raise HTTPException(409, tr(lang, "e_closed"))
     if result == "ended":
-        raise HTTPException(409, "Событие уже началось")
+        raise HTTPException(409, tr(lang, "e_started"))
     if result == "full":
-        raise HTTPException(409, "Все места заняты")
+        raise HTTPException(409, tr(lang, "e_full"))
     return {"joined": joined, "participants": count}
 
 
@@ -1525,11 +1803,10 @@ async def moderate_event(event_id: int, approve: bool, moderator: str):
 
     title = html.escape(ev["title"])
     if approve:
-        msg = (f"🎉 Ваше событие «{title}» одобрено и опубликовано!\n"
-               f"🗓 {fmt_dt_ru(ev['starts_at'])} · 📍 {html.escape(ev['location'])}")
+        spawn(notify_users([ev["creator_id"]], "events", "ev_ok", title=title,
+                           when=fmt_dt_ru(ev["starts_at"]), where=html.escape(ev["location"])))
     else:
-        msg = f"❌ Ваше событие «{title}» отклонено администратором."
-    spawn(notify_users([ev["creator_id"]], msg))
+        spawn(notify_users([ev["creator_id"]], "events", "ev_no", title=title))
     return "ok", ev
 
 
@@ -1604,6 +1881,152 @@ async def show_event_card(callback: types.CallbackQuery, event_id: int) -> None:
         return
     participants = await asyncio.to_thread(db_event_participants, event_id, 15)
     await _show(callback, event_card_text(ev, participants), event_card_kb(ev))
+
+
+
+# ================================================================ НАСТРОЙКИ, ОБРАЩЕНИЯ, НАПОМИНАНИЯ
+class SettingsIn(BaseModel):
+    lang: Optional[str] = None
+    notify_reports: Optional[bool] = None
+    notify_events: Optional[bool] = None
+    notify_reminders: Optional[bool] = None
+    hide_in_top: Optional[bool] = None
+
+
+class SupportIn(BaseModel):
+    text: str
+
+
+@app.get("/api/settings")
+async def api_get_settings(x_init_data: str = Header("", alias="X-Init-Data"),
+                           x_lang: str = Header("", alias="X-Lang")):
+    user_id, _ = identify(x_init_data, req_lang(x_lang))
+    return await asyncio.to_thread(db_prefs, user_id)
+
+
+@app.post("/api/settings")
+async def api_update_settings(body: SettingsIn, x_init_data: str = Header("", alias="X-Init-Data"),
+                              x_lang: str = Header("", alias="X-Lang")):
+    user_id, tg_user = identify(x_init_data, req_lang(x_lang))
+    changes = {k: v for k, v in body.dict().items() if v is not None}
+    if "lang" in changes and changes["lang"] not in LANGS:
+        changes.pop("lang")
+    username = f"@{tg_user['username']}" if tg_user.get("username") else (tg_user.get("first_name") or "Активист")
+    return await asyncio.to_thread(
+        db_update_prefs, user_id, username, (tg_user.get("first_name") or "")[:64], changes
+    )
+
+
+@app.post("/api/support")
+async def api_support(body: SupportIn, x_init_data: str = Header("", alias="X-Init-Data"),
+                      x_lang: str = Header("", alias="X-Lang")):
+    lang = req_lang(x_lang)
+    user_id, tg_user = identify(x_init_data, lang)
+    text = body.text.strip()[:1000]
+    if not text:
+        raise HTTPException(400, tr(lang, "e_support_empty"))
+    if await asyncio.to_thread(db_support_count_last_hour, user_id) >= 5:
+        raise HTTPException(429, tr(lang, "e_support_rate"))
+    await asyncio.to_thread(db_support_add, user_id, text)
+
+    who = html.escape(tg_user.get("first_name") or "—")
+    uname = f" (@{html.escape(tg_user['username'])})" if tg_user.get("username") else ""
+    msg = (
+        f"📩 <b>Сообщение от пользователя</b>\n"
+        f"👤 {who}{uname} · ID <code>{user_id}</code> · язык: {lang}\n\n"
+        f"{html.escape(text)}\n\n"
+        "↩️ <i>Чтобы ответить, нажмите «Ответить» (reply) на это сообщение.</i>"
+    )
+    delivered = 0
+    for admin_id, label in ADMINS.items():
+        try:
+            sent_msg = await bot.send_message(chat_id=admin_id, text=msg, parse_mode="HTML")
+            await asyncio.to_thread(db_support_link, admin_id, sent_msg.message_id, user_id)
+            delivered += 1
+        except Exception:
+            log.exception("Не удалось отправить обращение админу %s (%s)", label, admin_id)
+    return {"status": "ok", "delivered": delivered}
+
+
+@dp.message(F.reply_to_message, F.text)
+async def admin_support_reply(message: types.Message):
+    """Админ отвечает (reply) на обращение — бот пересылает ответ пользователю."""
+    label = ADMINS.get(message.from_user.id)
+    if label is None:
+        return
+    user_id = await asyncio.to_thread(db_support_target, message.chat.id, message.reply_to_message.message_id)
+    if user_id is None:
+        return                                   # обычный reply, не к обращению
+    lang = (await asyncio.to_thread(db_prefs, user_id))["lang"] or "ru"
+    try:
+        await bot.send_message(
+            chat_id=user_id, text=tr(lang, "support_reply", text=html.escape(message.text[:3000])), parse_mode="HTML"
+        )
+    except Exception as e:
+        log.warning("Не удалось отправить ответ пользователю %s: %s", user_id, e)
+        await message.reply("⚠️ Не удалось доставить ответ (пользователь мог заблокировать бота).")
+        return
+    await message.reply("✅ Ответ отправлен пользователю.")
+    for other_id in ADMINS:
+        if other_id != message.from_user.id:
+            try:
+                await bot.send_message(
+                    chat_id=other_id,
+                    text=f"ℹ️ Админ <b>{label}</b> ответил пользователю <code>{user_id}</code>:\n{html.escape(message.text[:500])}",
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                log.warning("Не удалось уведомить админа %s: %s", other_id, e)
+
+
+# --- напоминания о событиях (за сутки и за час), раз в 5 минут
+def db_due_reminders():
+    """События, до которых осталось ~24 ч или ~1 ч, и записавшиеся, которым ещё не напоминали."""
+    now = now_local()
+    windows = {
+        "day": (now + timedelta(hours=23, minutes=30), now + timedelta(hours=24)),
+        "hour": (now + timedelta(minutes=30), now + timedelta(hours=1)),
+    }
+    out = []
+    with closing(db()) as conn:
+        for kind, (lo, hi) in windows.items():
+            rows = conn.execute(
+                """
+                SELECT e.id, e.title, e.starts_at, e.location, p.user_id
+                FROM events e JOIN event_participants p ON p.event_id = e.id
+                WHERE e.status = 'approved' AND e.starts_at > ? AND e.starts_at <= ?
+                  AND NOT EXISTS (SELECT 1 FROM event_reminders r
+                                  WHERE r.event_id = e.id AND r.user_id = p.user_id AND r.kind = ?)
+                """,
+                (ts(lo), ts(hi), kind),
+            ).fetchall()
+            out += [(kind, *r) for r in rows]
+    return out
+
+
+def db_mark_reminded(event_id: int, user_id: int, kind: str) -> None:
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO event_reminders (event_id, user_id, kind) VALUES (?, ?, ?)",
+            (event_id, user_id, kind),
+        )
+
+
+async def reminders_loop() -> None:
+    await asyncio.sleep(20)
+    while True:
+        try:
+            for kind, event_id, title, starts_at, location, user_id in await asyncio.to_thread(db_due_reminders):
+                await asyncio.to_thread(db_mark_reminded, event_id, user_id, kind)   # сначала отмечаем — без дублей
+                await notify_users(
+                    [user_id], "reminders", "rem_day" if kind == "day" else "rem_hour",
+                    title=html.escape(title), when=fmt_dt_ru(starts_at), where=html.escape(location),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Ошибка в цикле напоминаний")
+        await asyncio.sleep(300)
 
 
 
