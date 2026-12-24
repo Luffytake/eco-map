@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import parse_qsl
 
+import aiohttp
 import uvicorn
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
@@ -106,6 +107,17 @@ def init_db() -> None:
                 chat_id INTEGER,
                 message_id INTEGER,
                 PRIMARY KEY (report_id, chat_id)
+            )
+            """
+        )
+        # отметки пользователей: новый бак или эко-проблема
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS marks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER, kind TEXT, latitude REAL, longitude REAL,
+                comment TEXT, photo_path TEXT,
+                created_at TEXT DEFAULT (datetime('now'))
             )
             """
         )
@@ -647,6 +659,8 @@ TXT = {
     },
     "anon": {"ru": "Эко Активист", "tg": "Фаъоли эко", "en": "Eco Activist"},
     # ошибки API
+    "e_photo_need": {"ru": "Прикрепите фото", "tg": "Акс замима кунед", "en": "Attach a photo"},
+    "e_point": {"ru": "Отметьте место в Худжанде", "tg": "Ҷойро дар Хуҷанд нишон диҳед", "en": "Mark a place in Khujand"},
     "e_auth": {"ru": "Нужна авторизация через Telegram", "tg": "Тавассути Telegram ворид шавед", "en": "Telegram sign-in required"},
     "e_photo_type": {"ru": "Разрешены только JPG, PNG, WEBP", "tg": "Танҳо JPG, PNG, WEBP иҷозат аст", "en": "Only JPG, PNG, WEBP are allowed"},
     "e_photo_size": {"ru": "Фото больше 10 МБ", "tg": "Акс аз 10 МБ зиёд аст", "en": "Photo is larger than 10 MB"},
@@ -829,7 +843,7 @@ async def api_receive_report(
     latitude: Optional[float] = Form(None),
     longitude: Optional[float] = Form(None),
     init_data: str = Form(""),
-    photo: UploadFile = File(...),
+    photo: Optional[UploadFile] = File(None),
     x_lang: str = Header("", alias="X-Lang"),
 ):
     lang = req_lang(x_lang)
@@ -861,18 +875,10 @@ async def api_receive_report(
     if username and not username.startswith(("@", "Активист", "Эко")):
         username = f"@{username}"
 
-    # --- фото
-    ext = ALLOWED_IMAGE_TYPES.get(photo.content_type)
-    if not ext:
-        raise HTTPException(400, tr(lang, "e_photo_type"))
-    content = await photo.read()
-    if len(content) > MAX_PHOTO_SIZE:
-        raise HTTPException(413, tr(lang, "e_photo_size"))
-
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}{ext}")
-    with open(file_path, "wb") as f:
-        f.write(content)
+    # --- фото (для «Добрых дел» необязательно)
+    if photo is None and action_type != "Добрые дела":
+        raise HTTPException(400, tr(lang, "e_photo_need"))
+    file_path = await save_photo(photo, lang) if photo else None
 
     report_id = await asyncio.to_thread(
         db_create_report, user_id, username, action_type, points, comment,
@@ -901,13 +907,15 @@ async def api_receive_report(
         # каждому админу отдельно: если один недоступен, второй всё равно получит отчёт
         for admin_id, label in ADMINS.items():
             try:
-                msg = await bot.send_photo(
-                    chat_id=admin_id,
-                    photo=FSInputFile(file_path),
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=keyboard,
-                )
+                if file_path:
+                    msg = await bot.send_photo(
+                        chat_id=admin_id, photo=FSInputFile(file_path), caption=caption,
+                        parse_mode="HTML", reply_markup=keyboard,
+                    )
+                else:
+                    msg = await bot.send_message(
+                        chat_id=admin_id, text=caption, parse_mode="HTML", reply_markup=keyboard,
+                    )
                 await asyncio.to_thread(db_save_admin_message, report_id, admin_id, msg.message_id)
             except Exception:
                 log.exception("Не удалось отправить отчёт админу %s (%s)", label, admin_id)
@@ -915,6 +923,154 @@ async def api_receive_report(
         log.exception("Не удалось подготовить отчёт для администраторов")
 
     return {"status": "success", "report_id": report_id}
+
+
+async def save_photo(photo: UploadFile, lang: str) -> str:
+    ext = ALLOWED_IMAGE_TYPES.get(photo.content_type)
+    if not ext:
+        raise HTTPException(400, tr(lang, "e_photo_type"))
+    content = await photo.read()
+    if len(content) > MAX_PHOTO_SIZE:
+        raise HTTPException(413, tr(lang, "e_photo_size"))
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}{ext}")
+    with open(path, "wb") as f:
+        f.write(content)
+    return path
+
+
+# ---------------------------------------------------------------- отметки на карте
+MARK_TITLES = {"bin": "🗑 Место для нового бака", "problem": "⚠️ Эко-проблема"}
+
+
+def db_add_mark(user_id, kind, lat, lon, comment, photo_path):
+    """Возвращает номер отметки или None, если превышен лимит (5 в час)."""
+    with closing(db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM marks WHERE user_id = ? AND created_at >= datetime('now', '-1 hour')",
+            (user_id,),
+        ).fetchone()[0]
+        if cnt >= 5:
+            return None
+        return conn.execute(
+            "INSERT INTO marks (user_id, kind, latitude, longitude, comment, photo_path) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, kind, lat, lon, comment, photo_path),
+        ).lastrowid
+
+
+@app.post("/api/mark")
+async def api_mark(
+    kind: str = Form(...),
+    latitude: float = Form(...),
+    longitude: float = Form(...),
+    comment: str = Form(""),
+    init_data: str = Form(""),
+    photo: Optional[UploadFile] = File(None),
+    x_lang: str = Header("", alias="X-Lang"),
+):
+    lang = req_lang(x_lang)
+    user_id, tg_user = identify(init_data, lang)
+    if kind not in MARK_TITLES or not (40.20 <= latitude <= 40.38 and 69.50 <= longitude <= 69.75):
+        raise HTTPException(400, tr(lang, "e_point"))
+    comment = comment.strip()[:500]
+    path = await save_photo(photo, lang) if photo else None
+    mark_id = await asyncio.to_thread(db_add_mark, user_id, kind, latitude, longitude, comment, path)
+    if mark_id is None:
+        raise HTTPException(429, tr(lang, "e_support_rate"))
+
+    who = html.escape(tg_user.get("username") or tg_user.get("first_name") or "—")
+    text = (f"<b>{MARK_TITLES[kind]} · отметка #{mark_id}</b>\n"
+            f"👤 {who} (ID: <code>{user_id}</code>)\n"
+            f"📍 <code>{latitude:.6f}, {longitude:.6f}</code>\n"
+            f"💬 {html.escape(comment) or 'без комментария'}")
+    delivered = 0
+    for admin_id, label in ADMINS.items():
+        try:
+            await bot.send_location(chat_id=admin_id, latitude=latitude, longitude=longitude)
+            if path:
+                await bot.send_photo(chat_id=admin_id, photo=FSInputFile(path), caption=text, parse_mode="HTML")
+            else:
+                await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML")
+            delivered += 1
+        except Exception:
+            log.exception("Не удалось отправить отметку админу %s", label)
+    return {"status": "ok", "delivered": delivered}
+
+
+# ---------------------------------------------------------------- воздух и погода (aqicn.org)
+AQICN_TOKEN = os.getenv("AQICN_TOKEN", "").strip()   # только из переменных Railway
+AIR_BOUNDS = "40.23,69.55,40.34,69.72"               # Худжанд
+AIR_TTL = 30 * 60
+AIR_MAX_AGE_HOURS = 6                                 # старее — не показываем
+_air = {"data": None, "until": 0.0}
+_air_lock = asyncio.Lock()
+
+
+def air_score(aqi: float) -> int:
+    """AQI 0 -> 100, AQI 300 и выше -> 0."""
+    return max(0, min(100, round(100 - aqi / 3)))
+
+
+async def fetch_air() -> dict:
+    stations, weather = [], {"t": [], "h": [], "w": []}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
+        async with s.get("https://api.waqi.info/v2/map/bounds",
+                         params={"latlng": AIR_BOUNDS, "networks": "all", "token": AQICN_TOKEN}) as r:
+            res = await r.json(content_type=None)
+        if res.get("status") != "ok":
+            raise RuntimeError("aqicn отклонил запрос")
+        for item in res["data"]:
+            try:
+                aqi = float(item["aqi"])
+                when = datetime.fromisoformat(item["station"]["time"].replace("Z", "+00:00"))
+                if datetime.now(timezone.utc) - when > timedelta(hours=AIR_MAX_AGE_HOURS):
+                    continue
+                uid = int(item["uid"])
+                stations.append({"name": item["station"]["name"], "lat": item["lat"], "lon": item["lon"],
+                                 "score": air_score(aqi), "uid": uid, "when": when})
+            except (KeyError, TypeError, ValueError):
+                continue
+        for st in stations:
+            uid = st.pop("uid")
+            key = f"A{-uid}" if uid < 0 else f"@{uid}"
+            try:
+                async with s.get(f"https://api.waqi.info/feed/{key}/", params={"token": AQICN_TOKEN}) as r:
+                    iaqi = (await r.json(content_type=None))["data"]["iaqi"]
+                for k in weather:
+                    if k in iaqi:
+                        weather[k].append(float(iaqi[k]["v"]))
+            except Exception as e:  # текст ошибки не пишем: в нём может быть токен
+                log.warning("Погода станции %s не получена (%s)", key, type(e).__name__)
+    updated = None
+    if stations:
+        newest = max(st["when"] for st in stations)
+        updated = (newest.astimezone(timezone.utc) + timedelta(hours=EVENT_TZ_HOURS)).strftime("%d.%m %H:%M")
+    for st in stations:
+        st.pop("when")
+    avg = lambda v: round(sum(v) / len(v), 1) if v else None
+    return {
+        "score": round(avg([st["score"] for st in stations])) if stations else None,
+        "temp": avg(weather["t"]), "humidity": avg(weather["h"]), "wind": avg(weather["w"]),
+        "updated": updated, "stations": stations,
+    }
+
+
+@app.get("/api/air")
+async def api_air():
+    empty = {"score": None, "temp": None, "humidity": None, "wind": None, "updated": None, "stations": []}
+    if not AQICN_TOKEN:
+        return empty
+    async with _air_lock:
+        if time.time() >= _air["until"]:
+            try:
+                _air["data"] = await fetch_air()
+                _air["until"] = time.time() + AIR_TTL
+            except Exception as e:
+                log.warning("Данные aqicn не получены (%s)", type(e).__name__)
+                _air["data"] = None
+                _air["until"] = time.time() + 300
+    return _air["data"] or empty
 
 
 @app.get("/api/user/{user_id}")
@@ -977,18 +1133,16 @@ async def handle_report_moderation(callback: types.CallbackQuery):
         await callback.answer("❌ Отчёт отклонён.")
 
     # html_text сохраняет форматирование исходной подписи; подпись у обоих админов одинакова
-    base = callback.message.html_text if callback.message.caption else ""
+    has_photo = bool(callback.message.photo)
+    base = callback.message.html_text
     targets = await asyncio.to_thread(db_get_admin_messages, report_id)
     targets = set(targets) | {(callback.message.chat.id, callback.message.message_id)}
     for chat_id, message_id in targets:
         try:
-            await bot.edit_message_caption(
-                chat_id=chat_id,
-                message_id=message_id,
-                caption=base + note,
-                parse_mode="HTML",
-                reply_markup=None,
-            )
+            edit = bot.edit_message_caption if has_photo else bot.edit_message_text
+            body = {"caption" if has_photo else "text": base + note}
+            await edit(chat_id=chat_id, message_id=message_id, parse_mode="HTML",
+                       reply_markup=None, **body)
         except Exception:
             log.exception("Не удалось обновить сообщение у админа %s", chat_id)
 
