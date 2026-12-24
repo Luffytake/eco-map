@@ -184,9 +184,8 @@
             box-shadow: 0 2px 8px rgba(0,0,0,0.45);
         }
         .map-btn:active { background: var(--surface-2); }
-        #locate-btn { top: 10px; right: 10px; }
-        #recenter-btn { top: 56px; right: 10px; display: none; color: var(--green); }
-        #recenter-btn.show { display: block; }
+        #recenter-btn { top: 10px; right: 10px; color: var(--green); }
+        #air-up { bottom: 26px; left: 10px; display: none; }
 
         .map-legend {
             position: absolute;
@@ -209,7 +208,7 @@
             position: absolute;
             top: 10px;
             left: 10px;
-            right: 112px;
+            right: 170px;
             z-index: 1000;
             background: var(--surface);
             border: 1px solid var(--border);
@@ -679,7 +678,7 @@
                 <div id="route-info">Строим маршрут…</div>
                 <button id="route-cancel" onclick="cancelRoute()" data-i18n="cancel">Отмена</button>
             </div>
-            <button class="map-btn" id="locate-btn" onclick="requestLocation(true)" data-i18n="locate">📍 Где я?</button>
+            <button class="map-btn" id="air-up">⬆️</button>
             <button class="map-btn" id="recenter-btn" onclick="recenter()" data-i18n="recenter">🧭 К моей позиции</button>
             <div id="map"></div>
             </div>
@@ -2215,7 +2214,7 @@
                 w = window.innerWidth; h = window.innerHeight;
                 canvas.width = w * dpr; canvas.height = h * dpr;
                 if (!sprites) return;
-                const count = Math.min(40, Math.round(w / 10));
+                const count = Math.min(35, Math.round(w / 11));
                 while (flakes.length < count) flakes.push(makeFlake(true));
                 flakes.length = Math.min(flakes.length, count);
             }
@@ -2490,6 +2489,12 @@
                 }
             });
         });
+
+        // ---------- кнопка «наверх»: свайп по карте двигает карту, а не страницу
+        const mapTab = document.getElementById('tab-map');
+        const airUp = document.getElementById('air-up');
+        mapTab.addEventListener('scroll', () => { airUp.style.display = mapTab.scrollTop > 30 ? 'block' : 'none'; });
+        airUp.addEventListener('click', () => mapTab.scrollTo({ top: 0, behavior: 'smooth' }));
 
         applyI18n();
         buildReportOptions();
