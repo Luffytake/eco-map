@@ -146,6 +146,19 @@
         }
         .leaflet-routing-container { display: none !important; }
 
+        /* вкладка карты прокручивается: сверху сводка, ниже карта в полный размер */
+        #tab-map.active { overflow-y: auto; }
+        .map-wrap { position: relative; flex: 0 0 100%; display: flex; flex-direction: column; }
+        #air-card { flex: none; margin: 10px; padding: 12px 14px; background: var(--surface);
+                    border: 1px solid var(--border); border-radius: 14px; }
+        #air-card .map-legend { position: static; margin: 8px 0 0; padding: 8px 0 0; background: none;
+                    border: 0; border-top: 1px solid var(--border); border-radius: 0; box-shadow: none; }
+        .air-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+        #air-score { font-size: 34px; font-weight: 700; }
+        #air-source { font-size: 11px; opacity: .65; margin-top: 6px; }
+        .pick-map { height: 260px; margin: 10px 0; border-radius: 10px; position: relative; z-index: 0; }
+        .mark-form[hidden] { display: none; }
+
         .route-btn {
             background-color: var(--green);
             color: white;
@@ -653,14 +666,23 @@
     <div class="content-area">
         <!-- Вкладка 1: Карта -->
         <div id="tab-map" class="tab-content active">
+            <div id="air-card">
+                <div class="air-row">
+                    <div><div data-i18n="air_title"></div><div id="air-weather"></div></div>
+                    <div id="air-score">—</div>
+                </div>
+                <div id="air-source"></div>
+                <div class="map-legend" data-i18n-html="legend">🔵 — Урна<br>🟢 — Мусорные баки</div>
+            </div>
+            <div class="map-wrap">
             <div id="route-panel">
                 <div id="route-info">Строим маршрут…</div>
                 <button id="route-cancel" onclick="cancelRoute()" data-i18n="cancel">Отмена</button>
             </div>
-            <div class="map-legend" data-i18n-html="legend">🔵 — Урна<br>🟢 — Мусорные баки</div>
             <button class="map-btn" id="locate-btn" onclick="requestLocation(true)" data-i18n="locate">📍 Где я?</button>
             <button class="map-btn" id="recenter-btn" onclick="recenter()" data-i18n="recenter">🧭 К моей позиции</button>
             <div id="map"></div>
+            </div>
         </div>
 
         <!-- Вкладка 2: Отправить отчёт -->
@@ -679,6 +701,30 @@
                     <input type="text" id="report-comment" placeholder="Например: Собрал 2 пакета пластика..." data-i18n-ph="report_comment_ph">
 
                     <button class="action-btn" id="submit-btn" onclick="sendReport()" data-i18n="report_submit">Отправить на проверку</button>
+                </div>
+                <div class="card" data-mark="bin">
+                    <h2 data-i18n="mark_bin"></h2>
+                    <button class="action-btn mark-open" data-i18n="mark_open"></button>
+                    <div class="mark-form" hidden>
+                        <div class="pick-map"></div>
+                        <label data-i18n="mark_comment"></label>
+                        <input type="text" class="mark-comment" maxlength="500">
+                        <label data-i18n="mark_photo"></label>
+                        <input type="file" class="mark-photo" accept="image/*">
+                        <button class="action-btn mark-send" data-i18n="report_submit"></button>
+                    </div>
+                </div>
+                <div class="card" data-mark="problem">
+                    <h2 data-i18n="mark_problem"></h2>
+                    <button class="action-btn mark-open" data-i18n="mark_open"></button>
+                    <div class="mark-form" hidden>
+                        <div class="pick-map"></div>
+                        <label data-i18n="mark_comment"></label>
+                        <input type="text" class="mark-comment" maxlength="500">
+                        <label data-i18n="mark_photo"></label>
+                        <input type="file" class="mark-photo" accept="image/*">
+                        <button class="action-btn mark-send" data-i18n="report_submit"></button>
+                    </div>
                 </div>
             </div>
         </div>
@@ -976,7 +1022,7 @@
                 set_help: "Помощь", set_rules: "Как начисляются баллы и ранги", set_contact: "Связаться с администратором",
                 set_fail: "Не удалось сохранить настройки",
                 rules_title: "Баллы и ранги",
-                rules_body: "<b>Как получать баллы</b><ul><li>Эко-отчёт: уборка территории +30, сдача пластика/стекла +20, новая урна +15, сигнал о переполненном баке +10. Баллы начисляются после проверки администратором.</li><li>События: за участие даётся награда (от 10 до 25 баллов, она указана в карточке). Баллы приходят после того, как администратор завершит событие.</li></ul><b>Ранги</b><ul><li>Эко-Новичок — с 0 XP</li><li>Эко-Защитник — со 100 XP</li><li>Эко-Активист — с 300 XP</li><li>Эко-Лидер — с 500 XP</li></ul><b>Проверка</b><br>Фото должно быть чётким и показывать вашу работу. Повторные и чужие фото отклоняются. Администратор может скрыть пользователя из топа.<br><br><b>Данные</b><br>В рейтинге показывается ваше имя из Telegram; скрыть его можно в настройках.",
+                rules_body: "<b>Как получать баллы</b><ul><li>Эко-отчёт: уборка территории +30, сдача пластика/стекла +20, новая урна +15, сигнал о переполненном баке +10, добрые дела +30. Баллы начисляются после проверки администратором.</li><li>События: за участие даётся награда (от 10 до 25 баллов, она указана в карточке). Баллы приходят после того, как администратор завершит событие.</li></ul><b>Ранги</b><ul><li>Эко-Новичок — с 0 XP</li><li>Эко-Защитник — со 100 XP</li><li>Эко-Активист — с 300 XP</li><li>Эко-Лидер — с 500 XP</li></ul><b>Проверка</b><br>Фото должно быть чётким и показывать вашу работу. Повторные и чужие фото отклоняются. Администратор может скрыть пользователя из топа.<br><br><b>Данные</b><br>В рейтинге показывается ваше имя из Telegram; скрыть его можно в настройках.",
                 c_title: "Сообщение администратору", c_hint: "Опишите вопрос или проблему. Ответ придёт в бот.",
                 c_ph: "Ваше сообщение…", c_send: "Отправить", c_sent: "Сообщение отправлено. Ответ придёт в этого бота.", c_empty: "Введите сообщение."
             },
@@ -1050,7 +1096,7 @@
                 set_help: "Кӯмак", set_rules: "Холҳо ва рутбаҳо чӣ тавр ҳисоб карда мешаванд", set_contact: "Бо администратор тамос гирифтан",
                 set_fail: "Танзимот захира нашуд",
                 rules_title: "Холҳо ва рутбаҳо",
-                rules_body: "<b>Холҳо чӣ тавр ҷамъ мешаванд</b><ul><li>Ҳисоботи эко: тозакунии ҳудуд +30, супоридани пластик/шиша +20, урнаи нав +15, хабар дар бораи контейнери пур +10. Холҳо пас аз санҷиши администратор ҳисоб карда мешаванд.</li><li>Чорабиниҳо: барои иштирок мукофот дода мешавад (аз 10 то 25 хол, дар корт нишон дода шудааст). Холҳо баъд аз он меоянд, ки администратор чорабиниро анҷом диҳад.</li></ul><b>Рутбаҳо</b><ul><li>Эко-Навомӯз — аз 0 XP</li><li>Эко-Ҳимоятгар — аз 100 XP</li><li>Эко-Фаъол — аз 300 XP</li><li>Эко-Пешво — аз 500 XP</li></ul><b>Санҷиш</b><br>Акс бояд возеҳ бошад ва кори шуморо нишон диҳад. Аксҳои такрорӣ ва бегона рад карда мешаванд. Администратор метавонад корбарро аз рейтинг пинҳон кунад.<br><br><b>Маълумот</b><br>Дар рейтинг номи шумо аз Telegram нишон дода мешавад; онро дар танзимот пинҳон кардан мумкин аст.",
+                rules_body: "<b>Холҳо чӣ тавр ҷамъ мешаванд</b><ul><li>Ҳисоботи эко: тозакунии ҳудуд +30, супоридани пластик/шиша +20, урнаи нав +15, хабар дар бораи контейнери пур +10, корҳои нек +30. Холҳо пас аз санҷиши администратор ҳисоб карда мешаванд.</li><li>Чорабиниҳо: барои иштирок мукофот дода мешавад (аз 10 то 25 хол, дар корт нишон дода шудааст). Холҳо баъд аз он меоянд, ки администратор чорабиниро анҷом диҳад.</li></ul><b>Рутбаҳо</b><ul><li>Эко-Навомӯз — аз 0 XP</li><li>Эко-Ҳимоятгар — аз 100 XP</li><li>Эко-Фаъол — аз 300 XP</li><li>Эко-Пешво — аз 500 XP</li></ul><b>Санҷиш</b><br>Акс бояд возеҳ бошад ва кори шуморо нишон диҳад. Аксҳои такрорӣ ва бегона рад карда мешаванд. Администратор метавонад корбарро аз рейтинг пинҳон кунад.<br><br><b>Маълумот</b><br>Дар рейтинг номи шумо аз Telegram нишон дода мешавад; онро дар танзимот пинҳон кардан мумкин аст.",
                 c_title: "Паём ба администратор", c_hint: "Саволи худро ё мушкилиро шарҳ диҳед. Ҷавоб ба бот меояд.",
                 c_ph: "Паёми шумо…", c_send: "Фиристодан", c_sent: "Паём фиристода шуд. Ҷавоб ба ҳамин бот меояд.", c_empty: "Паёмро нависед."
             },
@@ -1124,11 +1170,27 @@
                 set_help: "Help", set_rules: "How points and ranks work", set_contact: "Contact the administrator",
                 set_fail: "Could not save the settings",
                 rules_title: "Points and ranks",
-                rules_body: "<b>How to earn points</b><ul><li>Eco report: area cleanup +30, plastic/glass drop-off +20, new bin +15, overflowing container alert +10. Points are added after an administrator reviews the report.</li><li>Events: taking part earns a reward (10 to 25 points, shown on the card). Points arrive once an administrator marks the event as finished.</li></ul><b>Ranks</b><ul><li>Eco Newcomer — from 0 XP</li><li>Eco Defender — from 100 XP</li><li>Eco Activist — from 300 XP</li><li>Eco Leader — from 500 XP</li></ul><b>Review</b><br>The photo must be clear and show your work. Duplicate and borrowed photos are rejected. An administrator can hide a user from the ranking.<br><br><b>Your data</b><br>The ranking shows your Telegram name; you can hide it in the settings.",
+                rules_body: "<b>How to earn points</b><ul><li>Eco report: area cleanup +30, plastic/glass drop-off +20, new bin +15, overflowing container alert +10, good deeds +30. Points are added after an administrator reviews the report.</li><li>Events: taking part earns a reward (10 to 25 points, shown on the card). Points arrive once an administrator marks the event as finished.</li></ul><b>Ranks</b><ul><li>Eco Newcomer — from 0 XP</li><li>Eco Defender — from 100 XP</li><li>Eco Activist — from 300 XP</li><li>Eco Leader — from 500 XP</li></ul><b>Review</b><br>The photo must be clear and show your work. Duplicate and borrowed photos are rejected. An administrator can hide a user from the ranking.<br><br><b>Your data</b><br>The ranking shows your Telegram name; you can hide it in the settings.",
                 c_title: "Message to the administrator", c_hint: "Describe your question or problem. The reply will come to the bot.",
                 c_ph: "Your message…", c_send: "Send", c_sent: "Message sent. The reply will come to this bot.", c_empty: "Enter a message."
             }
         };
+
+        Object.assign(I18N.ru, { act_good: "Добрые дела", photo_opt: "Фотография (по желанию):",
+            air_title: "Воздух в Худжанде (0–100)", air_none: "Нет свежих данных", air_src: "Источник: aqicn.org (World Air Quality Index Project)",
+            air_upd: "обновлено", mark_bin: "🗑 Добавить новый бак/урну", mark_problem: "⚠️ Место с эко-проблемой",
+            mark_open: "Отметить на карте", mark_comment: "Комментарий (по желанию):", mark_photo: "Фотография (по желанию):",
+            mark_need: "Нажмите на карту, чтобы отметить место", mark_ok: "Отметка отправлена на проверку" });
+        Object.assign(I18N.tg, { act_good: "Корҳои нек", photo_opt: "Акс (ихтиёрӣ):",
+            air_title: "Ҳавои Хуҷанд (0–100)", air_none: "Маълумоти нав нест", air_src: "Манбаъ: aqicn.org (World Air Quality Index Project)",
+            air_upd: "навсозӣ", mark_bin: "🗑 Илова кардани қуттӣ/урнаи нав", mark_problem: "⚠️ Ҷойи дорои мушкили экологӣ",
+            mark_open: "Дар харита қайд кардан", mark_comment: "Шарҳ (ихтиёрӣ):", mark_photo: "Акс (ихтиёрӣ):",
+            mark_need: "Барои қайди ҷой харитаро пахш кунед", mark_ok: "Қайд барои санҷиш фиристода шуд" });
+        Object.assign(I18N.en, { act_good: "Good deeds", photo_opt: "Photo (optional):",
+            air_title: "Khujand air (0–100)", air_none: "No recent data", air_src: "Source: aqicn.org (World Air Quality Index Project)",
+            air_upd: "updated", mark_bin: "🗑 Add a new bin", mark_problem: "⚠️ Eco problem spot",
+            mark_open: "Mark on the map", mark_comment: "Comment (optional):", mark_photo: "Photo (optional):",
+            mark_need: "Tap the map to mark the place", mark_ok: "Mark sent for review" });
 
         const LS = {
             get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
@@ -1339,7 +1401,7 @@
             document.getElementById(`tab-${tabName}`).classList.add('active');
             document.querySelector(`.nav-item[data-tab="${tabName}"]`)?.classList.add('active');
 
-            if (tabName === 'map') setTimeout(() => map.invalidateSize(), 100);
+            if (tabName === 'map') { setTimeout(() => map.invalidateSize(), 100); loadAir(); }
             if (tabName === 'profile') loadProfile();
             if (tabName === 'leaderboard') loadLeaderboard();
             if (tabName === 'events') loadEvents();
@@ -1777,7 +1839,7 @@
                 notify(t('open_via_bot'));
                 return;
             }
-            if (!fileInput.files[0]) {
+            if (!fileInput.files[0] && actionSelect.value !== 'Добрые дела') {
                 notify(t('report_need_photo'));
                 return;
             }
@@ -1787,7 +1849,7 @@
 
             try {
                 const opt = actionSelect.options[actionSelect.selectedIndex];
-                const photo = await compressImage(fileInput.files[0]);
+                const photo = fileInput.files[0] ? await compressImage(fileInput.files[0]) : null;
 
                 const formData = new FormData();
                 formData.append('init_data', initData);
@@ -1795,7 +1857,7 @@
                 formData.append('action_type', opt.value);
                 formData.append('points', opt.dataset.points);
                 formData.append('comment', commentInput.value.trim());
-                formData.append('photo', photo, 'photo.jpg');
+                if (photo) formData.append('photo', photo, 'photo.jpg');
                 if (userLocation) {
                     formData.append('latitude', userLocation[0]);
                     formData.append('longitude', userLocation[1]);
@@ -2153,7 +2215,7 @@
                 w = window.innerWidth; h = window.innerHeight;
                 canvas.width = w * dpr; canvas.height = h * dpr;
                 if (!sprites) return;
-                const count = Math.min(55, Math.round(w / 7));
+                const count = Math.min(40, Math.round(w / 10));
                 while (flakes.length < count) flakes.push(makeFlake(true));
                 flakes.length = Math.min(flakes.length, count);
             }
@@ -2208,7 +2270,8 @@
             { v: 'Уборка территории', k: 'act_clean', e: '🧹', p: 30 },
             { v: 'Сдача пластика / стекла', k: 'act_recycle', e: '🍾', p: 20 },
             { v: 'Новое урна', k: 'act_urn', e: '🚮', p: 15 },
-            { v: 'Сигнал о переполнении', k: 'act_signal', e: '⚠️', p: 10 }
+            { v: 'Сигнал о переполнении', k: 'act_signal', e: '⚠️', p: 10 },
+            { v: 'Добрые дела', k: 'act_good', e: '💚', p: 30 }
         ];
         function buildReportOptions() {          // value остаётся русским: так отчёт видят админы
             const sel = document.getElementById('action-type');
@@ -2227,6 +2290,8 @@
         function rebuildDynamic() {              // перерисовываем всё, что собирается из JS
             buildReportOptions();
             buildCategoryOptions();
+            updatePhotoLabel();
+            renderAir();
             if (document.getElementById('events-list').innerHTML) renderEvents();
             if (lastPoints !== null) renderRank(lastPoints);
             if (document.getElementById('tab-leaderboard').classList.contains('active')) loadLeaderboard();
@@ -2335,11 +2400,104 @@
             }
         }
 
+        // ---------- воздух и погода
+        let airData = null;
+        const airLayer = L.layerGroup().addTo(map);
+        // меньше 40 — красный (чем грязнее, тем темнее), от 40 — зелёный (чем чище, тем насыщеннее)
+        const airColor = (s) => s < 40 ? `hsl(0, 85%, ${45 + s * 0.6}%)` : `hsl(120, 60%, ${70 - (s - 40) * 0.5}%)`;
+
+        function renderAir() {
+            const d = airData || {};
+            const has = d.score !== null && d.score !== undefined;
+            const score = document.getElementById('air-score');
+            score.textContent = has ? d.score : '—';
+            score.style.color = has ? airColor(d.score) : '';
+            const w = [];
+            if (d.temp != null) w.push(`🌡 ${Math.round(d.temp)}°C`);
+            if (d.humidity != null) w.push(`💧 ${Math.round(d.humidity)}%`);
+            if (d.wind != null) w.push(`💨 ${d.wind} м/с`);
+            document.getElementById('air-weather').textContent = has ? w.join('  ') : t('air_none');
+            document.getElementById('air-source').textContent =
+                t('air_src') + (d.updated ? `, ${t('air_upd')} ${d.updated}` : '');
+            airLayer.clearLayers();
+            (d.stations || []).forEach(s => {
+                const c = airColor(s.score);
+                L.circle([s.lat, s.lon], { radius: 600, color: c, weight: 1, fillColor: c, fillOpacity: 0.3 })
+                    .bindPopup(`<b>${esc(s.name)}</b><br>${s.score}/100`)
+                    .addTo(airLayer).bringToBack();
+            });
+        }
+        async function loadAir() {
+            try {
+                const res = await fetch(`${SERVER_URL}/api/air`);
+                if (!res.ok) throw new Error(res.status);
+                airData = await res.json();
+            } catch (_) { airData = null; }
+            renderAir();
+        }
+        setInterval(loadAir, 10 * 60 * 1000);
+
+        // ---------- подпись к фото в отчёте
+        function updatePhotoLabel() {
+            const label = document.querySelector('label[for="photo-file"]');
+            label.dataset.i18n = document.getElementById('action-type').value === 'Добрые дела' ? 'photo_opt' : 'report_photo';
+            label.textContent = t(label.dataset.i18n);
+        }
+        document.getElementById('action-type').addEventListener('change', updatePhotoLabel);
+
+        // ---------- отметки: новый бак и эко-проблема
+        document.querySelectorAll('[data-mark]').forEach(card => {
+            const q = (s) => card.querySelector(s);
+            let pick = null, pin = null;
+            q('.mark-open').addEventListener('click', () => {
+                q('.mark-form').hidden = false;
+                q('.mark-open').style.display = 'none';
+                pick = L.map(q('.pick-map')).setView(userLocation || [40.2850, 69.6250], 14);
+                L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+                    { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(pick);
+                pick.on('click', (e) => {
+                    if (pin) pin.setLatLng(e.latlng);
+                    else pin = L.marker(e.latlng).addTo(pick);
+                });
+            });
+            q('.mark-send').addEventListener('click', async () => {
+                if (!initData) { notify(t('open_via_bot')); return; }
+                if (!pin) { notify(t('mark_need')); return; }
+                const btn = q('.mark-send');
+                btn.disabled = true;
+                btn.textContent = t('sending');
+                try {
+                    const fd = new FormData();
+                    const at = pin.getLatLng();
+                    fd.append('init_data', initData);
+                    fd.append('kind', card.dataset.mark);
+                    fd.append('latitude', at.lat);
+                    fd.append('longitude', at.lng);
+                    fd.append('comment', q('.mark-comment').value.trim());
+                    const file = q('.mark-photo').files[0];
+                    if (file) fd.append('photo', await compressImage(file), 'photo.jpg');
+                    const res = await fetch(`${SERVER_URL}/api/mark`, { method: 'POST', headers: { 'X-Lang': LANG }, body: fd });
+                    if (!res.ok) throw new Error(await errText(res));
+                    pin.remove(); pin = null;
+                    q('.mark-comment').value = '';
+                    q('.mark-photo').value = '';
+                    notify(t('mark_ok'));
+                } catch (e) {
+                    notify(e.message);
+                } finally {
+                    btn.disabled = false;
+                    btn.textContent = t('report_submit');
+                }
+            });
+        });
+
         applyI18n();
         buildReportOptions();
+        updatePhotoLabel();
         syncSettings();
+        loadAir();
 
         requestLocation(false);
     </script>
 </body>
-</html>  
+</html>
